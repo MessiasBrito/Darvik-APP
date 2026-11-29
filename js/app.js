@@ -350,7 +350,7 @@ async function autoRefresh(){
   if(document.hidden) return;
   try{
     var changed = await refreshRemote();
-    var pw0 = PWREQ.length, oc0 = OCC_SIG; await refreshPwRequests(); if(PWREQ.length !== pw0 || OCC_SIG !== oc0) changed = true;
+    var oc0 = OCC_SIG; await refreshOccurrences(); if(OCC_SIG !== oc0) changed = true;
     if(changed){
       var ae = document.activeElement, typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName);
       if(document.getElementById('active-modal') || typing){ NEEDS_RENDER = true; }
@@ -374,7 +374,7 @@ function mapSoIn(so){ return { id:so.id, code:so.code, channel:so.channel, custo
 function mapPaymentIn(p){ return { id:p.id, salesOrderId:p.sales_order_id, amount: p.amount!=null? Number(p.amount): p.amount, method:p.method, note:p.note, createdAt: p.created_at? new Date(p.created_at).getTime(): null, createdBy:p.created_by }; }
 function mapShipmentIn(s){ return { id:s.id, salesOrderId:s.sales_order_id, trackingCode:s.tracking_code, status:s.status, events:s.events||[], createdAt: s.created_at? new Date(s.created_at).getTime(): null }; }
 function mapAuditIn(a){ return { id:a.id, timestamp: a.timestamp? new Date(a.timestamp).getTime(): null, userId:a.user_id, userName:a.user_name, action:a.action, entityType:a.entity_type, entityId:a.entity_id, details:a.details }; }
-function mapProfileToUser(p){ return { id:p.legacy_id, name:p.name, username:p.login, role:p.role, active:p.active, customPermissions:p.custom_permissions||null }; }
+function mapProfileToUser(p){ return { id:p.legacy_id, name:p.name, username:p.login, role:p.role, active:p.active, customPermissions:p.custom_permissions||null, email:p.email||'' }; }
 
 async function loadAllData(){
   var db = supabaseClient;
@@ -437,30 +437,18 @@ async function callManageUser(payload){
   return body;
 }
 
-/* ============ SENHA: PEDIDO AO ADMINISTRADOR, SENHA TEMPORARIA, TROCA ============
-   Fluxo: a pessoa pede na tela de login (funcao request_password_reset, sem
-   login) -> o administrador ve o pedido em "Usuarios", gera uma senha
-   temporaria (so ele ve, uma vez) -> no primeiro acesso a pessoa e obrigada a
-   criar uma senha nova. Precisa do SQL "ATUALIZACAO_senha_e_coletor" rodado no
-   Supabase do painel; sem ele, o sistema continua funcionando normalmente. */
-var PWREQ = [];          // pedidos pendentes (so o administrador carrega)
+/* ============ SENHA: CRIAÇÃO FORÇADA (primeiro acesso), TROCA ============
+   O "Esqueci a senha" por pedido ao administrador foi retirado em 29/11 —
+   agora é 100% por e-mail (ver renderLogin/btn-forgot e renderSetNewPassword
+   mais abaixo, que usam supabaseClient.auth.resetPasswordForEmail/updateUser
+   direto no Supabase Auth). O que continua existindo aqui é só a parte
+   "administrativa de verdade": quando o administrador CRIA um usuário novo ou
+   gera uma senha pontualmente (tela Usuários), a pessoa é obrigada a trocar
+   essa senha no primeiro acesso. Precisa do SQL de "must_change_password" já
+   rodado no Supabase do painel; sem ele, o sistema continua funcionando
+   normalmente (só não força a troca). */
 var FORCING_PW = false;  // true enquanto a pessoa precisa criar a senha nova
 var RECOVERY_MODE = false;  // true enquanto a pessoa está no link de "Esqueceu a senha?" (e-mail)
-async function refreshPwRequests(){ await refreshPwOnly(); await refreshOccurrences(); }
-async function refreshPwOnly(){
-  if(!SESSION || !currentUser() || !canAccessRoute('usuarios')){ PWREQ = []; return; }
-  try{
-    var r = await supabaseClient.from('password_requests').select('*').eq('status','PENDENTE').order('created_at',{ascending:true});
-    if(!r.error) PWREQ = r.data || [];
-  }catch(e){ /* tabela ainda nao criada: ignora */ }
-}
-function genTempPassword(){
-  var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789', out = '';
-  var buf = new Uint32Array(10);
-  (window.crypto || window.msCrypto).getRandomValues(buf);
-  for(var i=0;i<buf.length;i++) out += chars.charAt(buf[i] % chars.length);
-  return out;
-}
 function errDetail(e){ var t=String((e&&(e.message||e.error_description||e.code))||e||'').replace(/\s+/g,' ').slice(0,140); return t ? ' (Detalhe técnico: '+t+')' : ''; }
 function passwordProblem(p1, p2){
   if(!p1 || p1.length < 6) return 'A nova senha precisa ter pelo menos 6 caracteres.';
@@ -537,37 +525,6 @@ function openChangePasswordModal(){
     }catch(e){ btn.disabled=false; err('Não foi possível trocar a senha agora. Tente de novo.'+errDetail(e)); }
   });
 }
-/* Administrador: gera a senha temporaria de quem pediu (ou de qualquer usuario). */
-async function generateTempPasswordFor(login){
-  var u = STATE.users.find(function(x){ return x.username === login; });
-  if(!u){ toast('Usuário não encontrado.','bad'); return; }
-  if(!u.active){ toast('Esse usuário está inativo. Ative-o antes de gerar a senha.','bad'); return; }
-  var temp = genTempPassword();
-  try{
-    await callManageUser({ action:'update', legacyId:u.id, name:u.name, login:u.username, role:u.role, customPermissions:u.customPermissions, password:temp });
-  }catch(e){ toast('Não foi possível gerar a senha: '+(e.message||'erro'),'bad'); return; }
-  var warn = '';
-  var m = await supabaseClient.rpc('admin_mark_password_temporary', { p_login: login });
-  if(m.error) warn = 'A senha foi trocada, mas não foi possível marcar a troca obrigatória (confira se o SQL de atualização foi rodado).';
-  addAudit('Gerou senha temporária','usuario',u.id,u.name);
-  saveState();
-  await refreshPwRequests();
-  var html = '<div class="modal-head"><h3>Senha temporária gerada</h3><button class="modal-close" onclick="closeModal()">×</button></div>';
-  html += '<p>Passe esta senha para <b>'+esc(u.name)+'</b> (usuário <b>'+esc(u.username)+'</b>). Ela aparece só agora: se fechar esta janela, será preciso gerar outra.</p>';
-  html += '<div class="temp-pass-box"><span id="temp-pass-val">'+esc(temp)+'</span><button class="btn btn-sm" id="btn-copy-temp">Copiar</button></div>';
-  html += '<p class="small muted">No primeiro acesso, ' + esc(u.name.split(' ')[0]) + ' será obrigado(a) a criar uma senha nova.</p>';
-  if(warn) html += '<div class="login-error">'+esc(warn)+'</div>';
-  html += '<div class="modal-foot"><button class="btn btn-primary" onclick="closeModal()">Pronto</button></div>';
-  openModal(html);
-  document.getElementById('btn-copy-temp').addEventListener('click', function(){
-    var v = document.getElementById('temp-pass-val').textContent;
-    var done = function(){ toast('Senha copiada.','good'); };
-    if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(v).then(done, function(){}); }
-    else { var ta=document.createElement('textarea'); ta.value=v; document.body.appendChild(ta); ta.select(); try{document.execCommand('copy'); done();}catch(e){} ta.remove(); }
-  });
-  render();
-}
-
 /* ============ TOASTS ============ */
 function toast(msg, kind){
   var root = document.getElementById('toast-root');
@@ -635,12 +592,14 @@ var NAV_GROUPS = [
   ]},
   { label:'Compras', items:[
     { path:'compras', label:'Pedidos de compra', roles:['OPERADOR_ESTOQUE','COMPRADOR'], count:function(){ return STATE.purchaseOrders.filter(function(p){return p.status==='AGUARDANDO_RECEBIMENTO' || p.status==='RECEBIMENTO_COM_DIVERGENCIA';}).length; } },
-    { path:'recebimento', label:'Recebimento', roles:['OPERADOR_ESTOQUE'], count:function(){ return STATE.purchaseOrders.filter(function(p){return p.status==='AGUARDANDO_RECEBIMENTO';}).length; } }
+    { path:'recebimento', label:'Recebimento', roles:['OPERADOR_ESTOQUE'], count:function(){ return STATE.purchaseOrders.filter(function(p){return p.status==='AGUARDANDO_RECEBIMENTO';}).length; } },
+    { path:'divergencias', label:'Divergências', roles:['OPERADOR_ESTOQUE','COMPRADOR'], count:function(){ return occCountFor('ARMAZENAGEM'); } }
   ]},
   { label:'Vendas', items:[
     { path:'vendas', label:'Pedidos de venda', roles:['VENDEDOR'] },
     { path:'pagamento', label:'Pagamento (loja)', roles:['VENDEDOR'], count:function(){ return STATE.salesOrders.filter(function(o){return o.status==='AGUARDANDO_PAGAMENTO';}).length; } },
-    { path:'clientes', label:'Clientes', roles:['VENDEDOR'] }
+    { path:'clientes', label:'Clientes', roles:['VENDEDOR'] },
+    { path:'ocorrencias_vendas', label:'Ocorrências', roles:['VENDEDOR'], count:function(){ return occCountFor(['SEPARACAO','CONFERENCIA'], true); } }
   ]},
   { label:'Estoque', items:[
     { path:'estoque', label:'Estoque atual', roles:['OPERADOR_ESTOQUE'] },
@@ -650,7 +609,7 @@ var NAV_GROUPS = [
     { path:'expedicao', label:'Expedição (online)', roles:['VENDEDOR','OPERADOR_ESTOQUE'], count:function(){ return STATE.salesOrders.filter(function(o){return o.status==='AGUARDANDO_EXPEDICAO';}).length; } }
   ]},
   { label:'Administração', items:[
-    { path:'usuarios', label:'Usuários', roles:['ADMIN'], count:function(){ return PWREQ.length; } },
+    { path:'usuarios', label:'Usuários', roles:['ADMIN'] },
     { path:'historico', label:'Histórico / auditoria', roles:['ADMIN'] }
   ]}
 ];
@@ -677,6 +636,8 @@ var NAV_ICONS = {
   'estoque-gestao': '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8 12 3.5 20.5 8 12 12.5 3.5 8z"/><path d="M3.5 8v8L12 20.5 20.5 16V8"/><path d="M8 5.8 16.5 10.5"/></svg>',
   'vendas-faturamento': '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 20V9m6 11V4m6 16v-7m6 7V11"/></svg>',
   ocorrencias: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.5 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2v.1"/></svg>',
+  divergencias: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.5 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2v.1"/></svg>',
+  ocorrencias_vendas: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.5 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2v.1"/></svg>',
   'filas-pendentes': '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12h4"/></svg>',
   'dash-produtos': '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 7.5 12 3l8.5 4.5V16.5L12 21l-8.5-4.5z"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9"/></svg>',
   'dash-produto': '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 7.5 12 3l8.5 4.5V16.5L12 21l-8.5-4.5z"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9"/></svg>',
@@ -821,10 +782,10 @@ function renderLogin(){
       if(!me || !me.active){ showLoginError('Usuário desativado. Fale com o administrador.'); await supabaseClient.auth.signOut(); btn.disabled=false; return; }
       SESSION = { userId: me.id };
       if(await mustChangePassword()){
-        showForcePasswordChange(async function(){ await refreshPwRequests(); render(); });
+        showForcePasswordChange(async function(){ await refreshOccurrences(); render(); });
         return;
       }
-      await refreshPwRequests();
+      await refreshOccurrences();
       render();
     }catch(e){
       console.error(e);
@@ -920,6 +881,7 @@ var PAGE_TITLES = {
   vendas:'Pedidos de venda',
   pagamento:'Pagamento (loja física)', expedicao:'Expedição (vendas online)', usuarios:'Usuários', historico:'Histórico / auditoria',
   'estoque-gestao':'Estoque (gestão)', 'vendas-faturamento':'Vendas e faturamento', 'filas-pendentes':'Filas pendentes', ocorrencias:'Ocorrências',
+  divergencias:'Divergências', ocorrencias_vendas:'Ocorrências',
   'dash-produtos':'Produtos cadastrados', 'dash-produto':'Ficha do produto', 'dash-localizacoes':'Localizações',
   'dash-sem-estoque':'Produtos sem estoque', 'dash-vendas-ativas':'Pedidos de venda ativos'
 };
@@ -1730,39 +1692,48 @@ var OCC_RES = {
   vendas: ['Aguardar reposição','Enviar parcial','Trocar produto','Cancelar item'],
   estoque: ['Resolvido no estoque (ajuste)']
 };
+function canSeeAnyOccScreen(){ return canAccessRoute('ocorrencias') || canAccessRoute('divergencias') || canAccessRoute('ocorrencias_vendas'); }
 async function refreshOccurrences(){
-  if(!SESSION || !currentUser() || !canAccessRoute('ocorrencias')){ OCC = []; OCC_SIG = ''; return; }
+  if(!SESSION || !currentUser() || !canSeeAnyOccScreen()){ OCC = []; OCC_SIG = ''; return; }
   try{
     var r = await supabaseClient.from('occurrences').select('*').order('created_at',{ascending:false}).limit(300);
     if(!r.error){ OCC = r.data || []; OCC_SIG = OCC.map(function(o){ return o.id+o.status+((o.history||[]).length); }).join('|'); }
   }catch(e){ /* tabela ainda nao criada: ignora */ }
 }
 function occOpenCount(){ return OCC.filter(function(o){ return o.status !== 'RESOLVIDA'; }).length; }
+/* Conta ocorrências em aberto para o badge dos menus "Divergências" (Compras)
+   e "Ocorrências" (Vendas). stages pode ser uma string ou lista de stages;
+   mineOnly=true restringe a quem foi atribuído ao usuário atual (vendedor),
+   exceto para ADMIN, que sempre vê tudo. */
+function occCountFor(stages, mineOnly){
+  var list = Array.isArray(stages) ? stages : [stages];
+  var u = currentUser();
+  return OCC.filter(function(o){
+    if(list.indexOf(o.stage) < 0 || o.status === 'RESOLVIDA') return false;
+    if(mineOnly && u && u.role !== 'ADMIN' && o.assigned_legacy_id !== u.id) return false;
+    return true;
+  }).length;
+}
 function occDest(o){ return o.stage==='ARMAZENAGEM' ? 'Compras' : ('Vendas'+(o.assigned_name?' · '+o.assigned_name:'')); }
 function occBadge(st){ var m = OCC_STATUS[st] || ['info', st]; return '<span class="badge badge-'+m[0]+'">'+esc(m[1])+'</span>'; }
 function occQty(o){
   if(o.kind==='OUTROS') return '—';
   return esc(String(o.expected_qty))+' esperado · '+esc(String(o.actual_qty))+' real';
 }
-ROUTES.ocorrencias = function(){
-  var list = OCC.filter(function(o){
-    if(OCC_TAB !== 'TODAS' && o.stage !== OCC_TAB) return false;
-    return OCC_SHOW === 'ABERTAS' ? o.status !== 'RESOLVIDA' : o.status === 'RESOLVIDA';
-  });
-  var html = '<div class="toolbar"><div class="toolbar-left">';
-  [['TODAS','Todas'],['ARMAZENAGEM','Armazenagem'],['SEPARACAO','Separação'],['CONFERENCIA','Conferência']].forEach(function(t){
-    html += '<button class="btn btn-sm'+(OCC_TAB===t[0]?' btn-primary':'')+'" data-occ-tab="'+t[0]+'">'+t[1]+'</button> ';
-  });
-  html += '</div><div>';
+/* Tabela de ocorrências compartilhada pelas 3 telas (Estoque → Ocorrências,
+   completa; Compras → Divergências e Vendas → Ocorrências, cada uma já
+   filtrada antes de chegar aqui). */
+function occShowToggleHtml(){
+  var html = '<div>';
   [['ABERTAS','Em aberto'],['RESOLVIDAS','Resolvidas']].forEach(function(t){
     html += '<button class="btn btn-sm'+(OCC_SHOW===t[0]?' btn-primary':'')+'" data-occ-show="'+t[0]+'">'+t[1]+'</button> ';
   });
-  html += '</div></div>';
-  if(!list.length){
-    html += emptyState(OCC_SHOW==='ABERTAS' ? 'Nenhuma ocorrência em aberto.' : 'Nenhuma ocorrência resolvida.');
-    return html;
-  }
-  html += '<div class="table-wrap"><table><thead><tr><th>Código</th><th>Etapa</th><th>Produto</th><th>Motivo</th><th>Quantidades</th><th>Referência</th><th>Responsável</th><th>Status</th><th></th></tr></thead><tbody>';
+  html += '</div>';
+  return html;
+}
+function renderOccTable(list, emptyMsg){
+  if(!list.length) return emptyState(emptyMsg || (OCC_SHOW==='ABERTAS' ? 'Nenhuma ocorrência em aberto.' : 'Nenhuma ocorrência resolvida.'));
+  var html = '<div class="table-wrap"><table><thead><tr><th>Código</th><th>Etapa</th><th>Produto</th><th>Motivo</th><th>Quantidades</th><th>Referência</th><th>Responsável</th><th>Status</th><th></th></tr></thead><tbody>';
   list.forEach(function(o){
     var age = (Date.now() - new Date(o.created_at).getTime()) / 86400000;
     var old = o.status !== 'RESOLVIDA' && age >= 2;
@@ -1773,15 +1744,62 @@ ROUTES.ocorrencias = function(){
   });
   html += '</tbody></table></div>';
   return html;
-};
-ROUTES.ocorrencias__after = function(){
+}
+/* Liga os botões comuns às 3 telas (toggle Abertas/Resolvidas, abrir modal)
+   e atualiza os dados. path é o pathname da tela ("/ocorrencias",
+   "/divergencias" ou "/ocorrencias_vendas"), só para log/depuração. */
+function occScreenAfter(){
   document.querySelectorAll('[data-occ-tab]').forEach(function(b){ b.addEventListener('click', function(){ OCC_TAB = b.getAttribute('data-occ-tab'); render(); }); });
   document.querySelectorAll('[data-occ-show]').forEach(function(b){ b.addEventListener('click', function(){ OCC_SHOW = b.getAttribute('data-occ-show'); render(); }); });
   document.querySelectorAll('[data-occ-open]').forEach(function(b){ b.addEventListener('click', function(){
     var o = OCC.find(function(x){ return x.id === b.getAttribute('data-occ-open'); }); if(o) openOccurrenceModal(o);
   }); });
-  refreshOccurrences().then(function(){ if(currentPath()==='/ocorrencias' && !document.getElementById('active-modal')){ /* tabela pode ter chegado agora */ } });
+  refreshOccurrences();
+}
+ROUTES.ocorrencias = function(){
+  var list = OCC.filter(function(o){
+    if(OCC_TAB !== 'TODAS' && o.stage !== OCC_TAB) return false;
+    return OCC_SHOW === 'ABERTAS' ? o.status !== 'RESOLVIDA' : o.status === 'RESOLVIDA';
+  });
+  var html = '<div class="toolbar"><div class="toolbar-left">';
+  [['TODAS','Todas'],['ARMAZENAGEM','Armazenagem'],['SEPARACAO','Separação'],['CONFERENCIA','Conferência']].forEach(function(t){
+    html += '<button class="btn btn-sm'+(OCC_TAB===t[0]?' btn-primary':'')+'" data-occ-tab="'+t[0]+'">'+t[1]+'</button> ';
+  });
+  html += '</div>'+occShowToggleHtml()+'</div>';
+  html += renderOccTable(list);
+  return html;
 };
+ROUTES.ocorrencias__after = occScreenAfter;
+
+/* Compras → Divergências: só as ocorrências da Armazenagem (recebimento/
+   guarda de pedidos de compra), em vez da tela genérica de Estoque. */
+ROUTES.divergencias = function(){
+  var list = OCC.filter(function(o){
+    if(o.stage !== 'ARMAZENAGEM') return false;
+    return OCC_SHOW === 'ABERTAS' ? o.status !== 'RESOLVIDA' : o.status === 'RESOLVIDA';
+  });
+  var html = '<p class="muted small mb0">Divergências de quantidade apontadas pelo coletor ao armazenar itens de pedidos de compra (botão "Negar" — Falta/Sobra). Trate com o fornecedor e marque como resolvida quando estiver certo.</p>';
+  html += '<div class="toolbar"><div class="toolbar-left"></div>'+occShowToggleHtml()+'</div>';
+  html += renderOccTable(list, OCC_SHOW==='ABERTAS' ? 'Nenhuma divergência em aberto.' : 'Nenhuma divergência resolvida.');
+  return html;
+};
+ROUTES.divergencias__after = occScreenAfter;
+
+/* Vendas → Ocorrências: só as da Separação/Conferência, e só as atribuídas
+   ao vendedor logado (quem criou o pedido de venda) — admin vê todas. */
+ROUTES.ocorrencias_vendas = function(){
+  var u = currentUser();
+  var list = OCC.filter(function(o){
+    if(o.stage !== 'SEPARACAO' && o.stage !== 'CONFERENCIA') return false;
+    if(u && u.role !== 'ADMIN' && o.assigned_legacy_id !== u.id) return false;
+    return OCC_SHOW === 'ABERTAS' ? o.status !== 'RESOLVIDA' : o.status === 'RESOLVIDA';
+  });
+  var html = '<p class="muted small mb0">Pedidos de venda seus com falta/sobra na separação ou conferência. Combine com o cliente (aguardar reposição, enviar parcial, trocar produto ou cancelar o item) e marque como resolvida quando estiver certo.</p>';
+  html += '<div class="toolbar"><div class="toolbar-left"></div>'+occShowToggleHtml()+'</div>';
+  html += renderOccTable(list, OCC_SHOW==='ABERTAS' ? 'Nenhuma ocorrência em aberto para os seus pedidos.' : 'Nenhuma ocorrência resolvida.');
+  return html;
+};
+ROUTES.ocorrencias_vendas__after = occScreenAfter;
 function openOccurrenceModal(o){
   var open = o.status !== 'RESOLVIDA';
   var html = '<div class="modal-head"><h3>Ocorrência '+esc(o.code)+'</h3><button class="modal-close" onclick="closeModal()">×</button></div>';
@@ -1804,7 +1822,7 @@ function openOccurrenceModal(o){
     var opts = [];
     var u = currentUser();
     var adm = u && u.role === 'ADMIN';
-    if(adm || canAccessRoute(o.stage==='ARMAZENAGEM' ? 'compras' : 'vendas')) opts = opts.concat(o.stage==='ARMAZENAGEM' ? OCC_RES.compras : OCC_RES.vendas);
+    if(adm || canAccessRoute(o.stage==='ARMAZENAGEM' ? 'compras' : 'vendas') || canAccessRoute(o.stage==='ARMAZENAGEM' ? 'divergencias' : 'ocorrencias_vendas')) opts = opts.concat(o.stage==='ARMAZENAGEM' ? OCC_RES.compras : OCC_RES.vendas);
     if(adm || canAccessRoute('estoque')) opts = opts.concat(OCC_RES.estoque);
     if(o.stage==='ARMAZENAGEM' && o.kind!=='SOBRA') opts = opts.filter(function(x){ return x !== 'Sobra aceita'; });
     html += '<div class="field mt14"><label>Observação</label><textarea id="f-occ-note" rows="2" placeholder="Escreva o que foi feito ou combinado"></textarea></div>';
@@ -2979,19 +2997,12 @@ function permChecklistHtml(role, checkedList){
 function userHasColetor(u){ return u.role==='ADMIN' || !!(u.customPermissions && u.customPermissions.indexOf('coletor')>=0); }
 ROUTES.usuarios = function(){
   var html = '';
-  if(PWREQ.length){
-    html += '<div class="pw-requests"><h4>Pedidos de redefinição de senha <span class="nav-count">'+PWREQ.length+'</span></h4>';
-    PWREQ.forEach(function(r){
-      var u = STATE.users.find(function(x){ return x.username === r.login; });
-      html += '<div class="pw-req-row"><div><b>'+esc(u?u.name:r.login)+'</b> <span class="muted small">(usuário '+esc(r.login)+') · pediu em '+fmtDate(new Date(r.created_at).getTime())+'</span></div>';
-      html += '<div><button class="btn btn-sm btn-primary" data-gen-pass="'+esc(r.login)+'">Gerar senha temporária</button> <button class="btn btn-sm" data-dismiss-pass="'+esc(r.id)+'">Dispensar</button></div></div>';
-    });
-    html += '</div>';
-  }
   html += '<div class="toolbar"><div></div><button class="btn btn-primary" id="btn-add-user">+ Novo usuário</button></div>';
-  html += '<div class="table-wrap"><table><thead><tr><th>Nome</th><th>Usuário</th><th>Função</th><th>Coletor</th><th>Status</th><th></th></tr></thead><tbody>';
+  html += '<div class="table-wrap"><table><thead><tr><th>Nome</th><th>Usuário</th><th>Função</th><th>E-mail (p/ redefinir senha)</th><th>Coletor</th><th>Status</th><th></th></tr></thead><tbody>';
   STATE.users.forEach(function(u){
-    html += '<tr><td>'+esc(u.name)+'</td><td class="code-cell">'+esc(u.username||'—')+'</td><td>'+esc(roleLabel(u.role))+'</td><td>'+(userHasColetor(u)?'<span class="badge badge-good">Sim</span>':'<span class="badge badge-info">Não</span>')+'</td><td>'+(u.active?'<span class="badge badge-good">Ativo</span>':'<span class="badge badge-info">Inativo</span>')+'</td>';
+    html += '<tr><td>'+esc(u.name)+'</td><td class="code-cell">'+esc(u.username||'—')+'</td><td>'+esc(roleLabel(u.role))+'</td>';
+    html += '<td>'+(u.email?esc(u.email):'<span class="badge badge-warn">Não cadastrado</span>')+'</td>';
+    html += '<td>'+(userHasColetor(u)?'<span class="badge badge-good">Sim</span>':'<span class="badge badge-info">Não</span>')+'</td><td>'+(u.active?'<span class="badge badge-good">Ativo</span>':'<span class="badge badge-info">Inativo</span>')+'</td>';
     html += '<td class="right"><button class="btn btn-sm" data-edit-user="'+u.id+'">Editar</button> <button class="btn btn-sm" data-toggle-user="'+u.id+'">'+(u.active?'Desativar':'Ativar')+'</button></td></tr>';
   });
   html += '</tbody></table></div>';
@@ -2999,16 +3010,6 @@ ROUTES.usuarios = function(){
   return html;
 };
 ROUTES.usuarios__after = function(){
-  document.querySelectorAll('[data-gen-pass]').forEach(function(b){ b.addEventListener('click', function(){
-    b.disabled = true; generateTempPasswordFor(b.getAttribute('data-gen-pass')).then(function(){ b.disabled = false; });
-  }); });
-  document.querySelectorAll('[data-dismiss-pass]').forEach(function(b){ b.addEventListener('click', async function(){
-    b.disabled = true;
-    var r = await supabaseClient.from('password_requests').update({ status:'CANCELADA' }).eq('id', b.getAttribute('data-dismiss-pass'));
-    if(r.error){ toast('Não foi possível dispensar o pedido.','bad'); b.disabled=false; return; }
-    await refreshPwRequests(); render();
-  }); });
-  refreshPwRequests().then(function(){ var n = PWREQ.length, el = document.querySelector('.pw-requests'); if((n>0) !== !!el && currentPath()==='/usuarios') render(); });
   document.getElementById('btn-add-user').addEventListener('click', function(){ openUserForm(null); });
   document.querySelectorAll('[data-edit-user]').forEach(function(b){ b.addEventListener('click', function(){ openUserForm(findUser(b.getAttribute('data-edit-user'))); }); });
   document.querySelectorAll('[data-toggle-user]').forEach(function(b){ b.addEventListener('click', function(){
@@ -3023,6 +3024,8 @@ function openUserForm(user){
   var html = '<div class="modal-head"><h3>'+(user?'Editar usuário':'Novo usuário')+'</h3><button class="modal-close" onclick="closeModal()">×</button></div>';
   html += '<div class="field"><label>Nome</label><input type="text" id="f-user-name" value="'+(user?esc(user.name):'')+'"></div>';
   html += '<div class="field"><label>Usuário (login)</label><input type="text" id="f-user-username" autocapitalize="off" autocorrect="off" value="'+(user?esc(user.username||''):'')+'"></div>';
+  html += '<div class="field"><label>E-mail (para o usuário redefinir a própria senha)</label><input type="email" id="f-user-email" placeholder="nome@email.com" autocapitalize="off" autocorrect="off" value="'+(user?esc(user.email||''):'')+'">';
+  html += '<p class="small muted" style="margin-top:2px">Precisa estar preenchido para o botão "Esqueceu a senha?" (no login) funcionar para esta pessoa. Deixe em branco se ainda não quiser habilitar.</p></div>';
   html += '<div class="field"><label>Função</label><select id="f-user-role">'+ALL_ROLES.map(function(r){ return '<option value="'+r+'"'+(user&&user.role===r?' selected':'')+'>'+roleLabel(r)+'</option>'; }).join('')+'</select></div>';
   html += '<div class="field" id="perm-field"><label>Permissões de telas (acesso personalizado)</label>';
   html += '<p class="small muted" style="margin-top:-2px">A função acima já marca as telas padrão dela — marque ou desmarque qualquer tela para personalizar o acesso só deste operador. Telas com <span class="badge badge-warn">acesso administrativo</span> permitem gerenciar outros usuários mesmo sem a função Administrador.</p>';
@@ -3050,12 +3053,14 @@ function openUserForm(user){
   document.getElementById('save-user').addEventListener('click', async function(){
     var name = document.getElementById('f-user-name').value.trim();
     var username = document.getElementById('f-user-username').value.trim().toLowerCase();
+    var email = document.getElementById('f-user-email').value.trim().toLowerCase();
     var role = document.getElementById('f-user-role').value;
     var pass = document.getElementById('f-user-pass').value;
     var pass2 = document.getElementById('f-user-pass2').value;
     document.getElementById('user-form-error').style.display='none';
     if(!name){ showErr('Informe o nome.'); return; }
     if(!username){ showErr('Informe o usuário (login).'); return; }
+    if(email && email.indexOf('@')<0){ showErr('Digite um e-mail válido, ou deixe em branco.'); return; }
     var dup = STATE.users.find(function(u){ return u.username && u.username.toLowerCase()===username && (!user || u.id!==user.id); });
     if(dup){ showErr('Já existe um usuário com esse login.'); return; }
     if(!user && !pass){ showErr('Informe uma senha.'); return; }
@@ -3070,13 +3075,13 @@ function openUserForm(user){
     btn.disabled = true;
     try{
       if(!user){
-        var created = await callManageUser({ action:'create', name:name, login:username, role:role, customPermissions:customPermissions, password:pass });
-        STATE.users.push({ id:created.id, name:name, username:username, role:role, active:true, customPermissions:customPermissions });
+        var created = await callManageUser({ action:'create', name:name, login:username, role:role, customPermissions:customPermissions, password:pass, email:email||undefined });
+        STATE.users.push({ id:created.id, name:name, username:username, role:role, active:true, customPermissions:customPermissions, email:email||'' });
         addAudit('Cadastrou usuário','usuario',created.id,name);
         closeModal(); toast('Usuário criado.','good'); saveState();
       } else {
-        await callManageUser({ action:'update', legacyId:user.id, name:name, login:username, role:role, customPermissions:customPermissions, password: pass||undefined });
-        user.name=name; user.username=username; user.role=role; user.customPermissions=customPermissions;
+        await callManageUser({ action:'update', legacyId:user.id, name:name, login:username, role:role, customPermissions:customPermissions, password: pass||undefined, email:email||undefined });
+        user.name=name; user.username=username; user.role=role; user.customPermissions=customPermissions; user.email=email||'';
         addAudit('Editou usuário','usuario',user.id,name);
         closeModal(); toast('Salvo.','good'); saveState();
       }
@@ -3112,10 +3117,10 @@ async function boot(){
       var me = STATE.users.find(function(u){ return u.username === loginFromEmail; });
       if(me && me.active){ SESSION = { userId: me.id }; }
       if(SESSION && await mustChangePassword()){
-        showForcePasswordChange(async function(){ await refreshPwRequests(); render(); });
+        showForcePasswordChange(async function(){ await refreshOccurrences(); render(); });
         return;
       }
-      await refreshPwRequests();
+      await refreshOccurrences();
     }
   }catch(e){ console.error('Falha ao restaurar sessão:', e); }
   render();
