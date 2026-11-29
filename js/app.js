@@ -7,6 +7,12 @@
    do CDN do Supabase (carregado antes deste arquivo, em index.html) cria
    window.supabase. */
 var supabaseClient = window.supabase.createClient(window.DARVIK_CONFIG.SUPABASE_URL, window.DARVIK_CONFIG.SUPABASE_ANON_KEY);
+// Registrado já aqui (não só dentro de boot()) para não perder o evento:
+// o Supabase processa o link de "Esqueceu a senha?" assim que a página
+// carrega, antes mesmo do DOMContentLoaded rodar boot().
+supabaseClient.auth.onAuthStateChange(function(event){
+  if(event === 'PASSWORD_RECOVERY'){ RECOVERY_MODE = true; renderSetNewPassword(); }
+});
 var PAGE_TITLE = 'DARVIK';
 var LOGO_URL = 'assets/logo.jpg';
 
@@ -439,6 +445,7 @@ async function callManageUser(payload){
    Supabase do painel; sem ele, o sistema continua funcionando normalmente. */
 var PWREQ = [];          // pedidos pendentes (so o administrador carrega)
 var FORCING_PW = false;  // true enquanto a pessoa precisa criar a senha nova
+var RECOVERY_MODE = false;  // true enquanto a pessoa está no link de "Esqueceu a senha?" (e-mail)
 async function refreshPwRequests(){ await refreshPwOnly(); await refreshOccurrences(); }
 async function refreshPwOnly(){
   if(!SESSION || !currentUser() || !canAccessRoute('usuarios')){ PWREQ = []; return; }
@@ -825,30 +832,31 @@ function renderLogin(){
       btn.disabled=false;
     }
   }
-  // "Esqueceu a senha?": a pessoa pede ao administrador, que gera uma senha
-  // temporaria. A resposta e sempre a mesma (nao revela se o usuario existe).
+  // "Esqueceu a senha?": a pessoa digita o e-mail cadastrado e recebe, por
+  // e-mail de verdade (Supabase Auth), um link para definir uma senha nova.
+  // A resposta e sempre a mesma (nao revela se o e-mail existe no sistema).
   document.getElementById('btn-forgot').addEventListener('click', function(){
-    var typed = document.getElementById('f-login-user').value.trim();
     var form = document.querySelector('.login-form');
     form.innerHTML = '<p class="sub">Esqueceu a senha?</p>'
-      + '<p class="small" style="margin:-8px 0 14px;line-height:1.5;color:#51607a">Digite seu usuário. O pedido vai para o administrador, que vai gerar uma senha temporária para você.</p>'
-      + '<div class="field"><label>Usuário</label><div class="input-icon">'+ICON_USER+'<input type="text" id="f-reset-user" placeholder="Digite seu usuário de acesso" autocomplete="username" autocapitalize="off" autocorrect="off"></div></div>'
+      + '<p class="small" style="margin:-8px 0 14px;line-height:1.5;color:#51607a">Digite o e-mail cadastrado. Vamos enviar um link para você definir uma senha nova.</p>'
+      + '<div class="field"><label>E-mail</label><div class="input-icon">'+ICON_USER+'<input type="email" id="f-reset-email" placeholder="seu@email.com" autocomplete="email" autocapitalize="off" autocorrect="off"></div></div>'
       + '<div id="reset-msg" class="login-error" style="display:none;margin-top:4px"></div>'
-      + '<button class="btn btn-primary btn-login-submit" id="btn-send-reset">Enviar pedido</button>'
+      + '<button class="btn btn-primary btn-login-submit" id="btn-send-reset">Enviar link por e-mail</button>'
       + '<button type="button" class="login-forgot" id="btn-back-login" style="align-self:center;margin-top:14px">Voltar ao login</button>';
-    var inp = document.getElementById('f-reset-user'); inp.value = typed; inp.focus();
+    var inp = document.getElementById('f-reset-email'); inp.focus();
     function msg(t, ok){ var m=document.getElementById('reset-msg'); m.textContent=t; m.style.display='block'; m.classList.toggle('login-ok', !!ok); }
     async function send(){
-      var u = inp.value.trim().toLowerCase();
-      if(!u){ msg('Digite o seu usuário.', false); return; }
+      var email = inp.value.trim();
+      if(!email || email.indexOf('@')<0){ msg('Digite um e-mail válido.', false); return; }
       var b = document.getElementById('btn-send-reset'); b.disabled = true;
       try{
-        var r = await supabaseClient.rpc('request_password_reset', { p_login: u });
-        if(r.error) throw r.error;
-        msg('Pedido enviado! Avise o administrador do sistema para ele gerar a sua senha temporária.', true);
+        await supabaseClient.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin + window.location.pathname });
+        msg('Se esse e-mail estiver cadastrado, enviamos um link para redefinir a senha. Confira também a caixa de spam.', true);
       }catch(e){
-        b.disabled = false; msg('Não foi possível enviar o pedido agora. Fale com o administrador do sistema.'+errDetail(e), false);
+        // Mesmo num erro de rede, não damos pista se o e-mail existe ou não.
+        msg('Se esse e-mail estiver cadastrado, enviamos um link para redefinir a senha. Confira também a caixa de spam.', true);
       }
+      b.disabled = false;
     }
     document.getElementById('btn-send-reset').addEventListener('click', send);
     inp.addEventListener('keydown', function(e){ if(e.key==='Enter'){ e.preventDefault(); send(); } });
@@ -857,6 +865,50 @@ function renderLogin(){
   document.getElementById('btn-login').addEventListener('click', doLogin);
   document.getElementById('f-login-user').addEventListener('keydown', function(e){ if(e.key==='Enter'){ e.preventDefault(); document.getElementById('f-login-pass').focus(); } });
   document.getElementById('f-login-pass').addEventListener('keydown', function(e){ if(e.key==='Enter'){ e.preventDefault(); doLogin(); } });
+}
+
+/* ============ REDEFINIR SENHA (link por e-mail) ============
+   Depois que a pessoa clica no link do e-mail de "Esqueceu a senha?", o
+   Supabase Auth detecta sozinho os dados na URL e dispara o evento
+   'PASSWORD_RECOVERY' (ouvido logo no início deste arquivo). Esta tela
+   pede a senha nova e chama updateUser — sem precisar de senha atual,
+   já que a pessoa chegou aqui autenticada pelo link do e-mail. */
+function renderSetNewPassword(){
+  var root = document.getElementById('root');
+  var html = '<div id="login-screen"'+(LOGIN_CLARO?' class="login-light"':'')+'>'
+        + '<img class="login-logo-top" src="assets/'+(LOGIN_CLARO?'logo.jpg':'logo.png')+'" alt="Darvik Logistics &amp; Technology">'
+        + '<div class="login-system">Controle de estoque</div>'
+        + '<div class="login-layout"><div class="login-brand">'
+        + '<div class="login-hello">Quase lá</div><h1 class="login-welcome">Nova senha</h1>'
+        + '<div class="login-slogan">Conectando o Micro ao Macro</div>'
+        + '</div>';
+  html += '<div class="login-form">';
+  html += '<p class="sub">Defina sua nova senha</p>';
+  html += '<div class="field"><label>Nova senha</label><div class="input-icon"><input type="password" id="f-newpw-1" placeholder="Mínimo 6 caracteres" autocomplete="new-password"></div></div>';
+  html += '<div class="field"><label>Confirmar nova senha</label><div class="input-icon"><input type="password" id="f-newpw-2" placeholder="Repita a senha" autocomplete="new-password"></div></div>';
+  html += '<div id="newpw-msg" class="login-error" style="display:none"></div>';
+  html += '<button class="btn btn-primary btn-login-submit" id="btn-save-newpw">Salvar nova senha</button>';
+  html += '</div></div></div>';
+  root.innerHTML = html;
+  function msg(t){ var m=document.getElementById('newpw-msg'); m.textContent=t; m.style.display='block'; }
+  document.getElementById('btn-save-newpw').addEventListener('click', async function(){
+    var p1 = document.getElementById('f-newpw-1').value, p2 = document.getElementById('f-newpw-2').value;
+    if(p1.length < 6){ msg('A senha precisa ter pelo menos 6 caracteres.'); return; }
+    if(p1 !== p2){ msg('As senhas não coincidem.'); return; }
+    var b = document.getElementById('btn-save-newpw'); b.disabled = true; b.textContent = 'Salvando…';
+    try{
+      var r = await supabaseClient.auth.updateUser({ password: p1 });
+      if(r.error) throw r.error;
+      RECOVERY_MODE = false;
+      await supabaseClient.auth.signOut();
+      SESSION = null; CURRENT_AUTH = null;
+      renderLogin();
+      toast('Senha redefinida! Faça login com sua nova senha.','good');
+    }catch(e){
+      b.disabled = false; b.textContent = 'Salvar nova senha';
+      msg('Não foi possível salvar a nova senha agora.'+errDetail(e));
+    }
+  });
 }
 
 /* ============ MAIN RENDER DISPATCH ============ */
@@ -873,7 +925,7 @@ var PAGE_TITLES = {
 };
 
 function render(){
-  if(FORCING_PW) return;
+  if(FORCING_PW || RECOVERY_MODE) return;
   if(!SESSION || !currentUser()){ renderLogin(); return; }
   var path = currentPath();
   var seg = path.split('/').filter(Boolean);
