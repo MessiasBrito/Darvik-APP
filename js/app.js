@@ -3080,7 +3080,8 @@ ROUTES.usuarios = function(){
     html += '<tr><td>'+esc(u.name)+'</td><td class="code-cell">'+esc(u.username||'—')+'</td><td>'+esc(roleLabel(u.role))+'</td>';
     html += '<td>'+(u.email?esc(u.email):'<span class="badge badge-warn">Não cadastrado</span>')+'</td>';
     html += '<td>'+(userHasColetor(u)?'<span class="badge badge-good">Sim</span>':'<span class="badge badge-info">Não</span>')+'</td><td>'+(u.active?'<span class="badge badge-good">Ativo</span>':'<span class="badge badge-info">Inativo</span>')+'</td>';
-    html += '<td class="right"><button class="btn btn-sm" data-edit-user="'+u.id+'">Editar</button> <button class="btn btn-sm" data-toggle-user="'+u.id+'">'+(u.active?'Desativar':'Ativar')+'</button></td></tr>';
+    var isSelf = currentUser() && currentUser().id===u.id;
+    html += '<td class="right"><button class="btn btn-sm" data-edit-user="'+u.id+'">Editar</button> <button class="btn btn-sm" data-toggle-user="'+u.id+'">'+(u.active?'Desativar':'Ativar')+'</button>'+(isSelf?'':' <button class="btn btn-sm btn-danger" data-del-user="'+u.id+'">Excluir</button>')+'</td></tr>';
   });
   html += '</tbody></table></div>';
   html += '<p class="small muted mt14">Cada usuário entra com seu próprio usuário e senha. Esta é uma proteção do nível da aplicação: como o sistema roda inteiramente no navegador (sem servidor), qualquer pessoa com acesso técnico ao link pode inspecionar o código. Ainda assim, a senha nunca fica salva em texto puro — apenas seu hash.</p>';
@@ -3093,6 +3094,21 @@ ROUTES.usuarios__after = function(){
     var u = findUser(b.getAttribute('data-toggle-user')); u.active = !u.active;
     addAudit(u.active?'Ativou usuário':'Desativou usuário','usuario',u.id,u.name);
     toast('Atualizado.','good'); saveState();
+  }); });
+  document.querySelectorAll('[data-del-user]').forEach(function(b){ b.addEventListener('click', async function(){
+    var u = findUser(b.getAttribute('data-del-user'));
+    if(!u) return;
+    if(!confirm('Excluir o usuário '+u.name+' ("'+u.username+'")? Essa ação não pode ser desfeita — o login, a senha e o e-mail dele ficam livres pra usar em outro usuário.')) return;
+    b.disabled = true;
+    try{
+      await callManageUser({ action:'delete', legacyId:u.id });
+      STATE.users = STATE.users.filter(function(x){ return x.id!==u.id; });
+      addAudit('Excluiu usuário','usuario',u.id,u.name);
+      toast('Usuário excluído.','good'); saveState(); render();
+    }catch(err){
+      b.disabled = false;
+      toast(err.message || 'Erro ao excluir usuário.','bad');
+    }
   }); });
 };
 
