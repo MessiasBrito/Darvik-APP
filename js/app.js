@@ -2901,7 +2901,11 @@ function submitSalesOrder(channel){
   var code = 'PED-'+pad4(STATE.meta.seq.so-1);
   var items = TEMP_SO_ITEMS.map(function(it){ return { id:uid('soi'), productId:it.productId, variationId:it.variationId||null, qty:it.qty, locationId:null, separated:false, conferred:false }; });
   var customerId = document.getElementById('f-so-customer') ? document.getElementById('f-so-customer').value || null : null;
-  STATE.salesOrders.push({ id:id, code:code, channel:channel, customerId:customerId, items:items, status:'AGUARDANDO_SEPARACAO', priority: channel==='LOJA'?'ALTA':'NORMAL', createdAt:Date.now(), createdBy: currentUser()?currentUser().id:null });
+  /* Venda na loja física: só libera pra separação DEPOIS do pagamento — o
+     pedido nasce direto em "Aguardando pagamento". Online segue como antes
+     (vai direto pra separação; pagamento online já é resolvido fora daqui). */
+  var initialStatus = channel==='LOJA' ? 'AGUARDANDO_PAGAMENTO' : 'AGUARDANDO_SEPARACAO';
+  STATE.salesOrders.push({ id:id, code:code, channel:channel, customerId:customerId, items:items, status:initialStatus, priority: channel==='LOJA'?'ALTA':'NORMAL', createdAt:Date.now(), createdBy: currentUser()?currentUser().id:null });
   addAudit('Criou pedido de venda','pedido_venda',id,code);
   closeModal(); toast('Pedido criado.','good'); saveState();
   setRoute('/vendas/'+id);
@@ -2969,7 +2973,25 @@ ROUTES.vendas__after = function(args){
 };
 
 /* ============ PAGAMENTO (loja física) ============ */
+function alreadyPaid(orderId){ return STATE.payments.some(function(p){ return p.salesOrderId===orderId; }); }
+/* Segurança: um pedido de loja já pago (gate antes da separação) não deve
+   pedir pagamento de novo caso volte a aparecer como "Aguardando pagamento"
+   depois de conferido (isso pode acontecer na ponte com o coletor, que é
+   quem resolve esse status lá — fora do que a gente controla aqui). Se já
+   tem um pagamento registrado pra ele, conclui direto, sem cobrar de novo. */
+function autoResolveDoublePaid(){
+  var changed = false;
+  STATE.salesOrders.forEach(function(o){
+    if(o.status==='AGUARDANDO_PAGAMENTO' && alreadyPaid(o.id)){
+      o.status = 'CONCLUIDO';
+      addAudit('Concluiu automaticamente (já pago antes da separação)','pedido_venda',o.id,o.code);
+      changed = true;
+    }
+  });
+  if(changed) saveState();
+}
 ROUTES.pagamento = function(){
+  autoResolveDoublePaid();
   var q = STATE.salesOrders.filter(function(o){ return o.status==='AGUARDANDO_PAGAMENTO'; });
   if(q.length===0) return emptyState('Nenhum pedido aguardando pagamento.');
   var html = '<div class="table-wrap"><table><thead><tr><th>Pedido</th><th>Cliente</th><th>Total</th><th></th></tr></thead><tbody>';
@@ -2998,10 +3020,18 @@ function openPaymentFlow(orderId){
     var method = document.getElementById('f-pay-method').value;
     var amount = Number(document.getElementById('f-pay-amount').value)||0;
     var u = currentUser();
+    var isFirstPayment = !alreadyPaid(o.id);
     STATE.payments.push({ id:uid('pay'), salesOrderId:o.id, amount:amount, method:method, createdBy:u?u.id:null, createdAt:Date.now() });
-    o.status = 'CONCLUIDO';
     addAudit('Recebeu pagamento','pedido_venda',o.id, method+' — '+money(amount));
-    closeModal(); toast('Pagamento confirmado. Pedido concluído.','good'); saveState();
+    if(isFirstPayment && o.channel==='LOJA'){
+      /* Primeiro pagamento de uma venda na loja = o gate antes da separação.
+         Libera o pedido pro coletor separar agora. */
+      o.status = 'AGUARDANDO_SEPARACAO';
+      closeModal(); toast('Pagamento confirmado. Liberado para separação.','good'); saveState();
+    } else {
+      o.status = 'CONCLUIDO';
+      closeModal(); toast('Pagamento confirmado. Pedido concluído.','good'); saveState();
+    }
   });
 }
 
