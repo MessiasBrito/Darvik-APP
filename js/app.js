@@ -123,6 +123,9 @@ function totalStockForProduct(productId, variationId){
   });
   return total;
 }
+function activeProducts(){
+  return STATE.products.filter(function(p){ return p.active!==false; });
+}
 function stockAtLocation(locationId){
   var total = 0;
   STATE.stock.forEach(function(s){ if(s.locationId===locationId) total += s.quantity; });
@@ -133,15 +136,30 @@ function locationsForProduct(productId, variationId){
     return s.productId===productId && (variationId===undefined || (s.variationId||null)===(variationId||null)) && s.quantity>0;
   }).sort(function(a,b){ return b.quantity-a.quantity; });
 }
-function suggestLocationForNewItem(){
-  var best = null, bestFree = -1;
+/* Sugere uma localização pra guardar um item recebido. Regra: só sugere um
+   endereço que esteja VAZIO, ou que já tenha esse MESMO produto/variação
+   guardado — nunca um endereço ocupado por um produto diferente (senão
+   mistura item na mesma caixinha/posição). Entre os que passam nessa regra,
+   prefere primeiro reaproveitar um local que já tem esse produto e ainda tem
+   espaço; senão, o local vazio com mais capacidade livre. */
+function suggestLocationForNewItem(productId, variationId){
+  var bestSame = null, bestSameFree = -1;
+  var bestEmpty = null, bestEmptyFree = -1;
   STATE.locations.forEach(function(l){
-    var occ = stockAtLocation(l.id);
+    var rows = STATE.stock.filter(function(s){ return s.locationId===l.id && s.quantity>0; });
+    var occ = rows.reduce(function(s,r){ return s+r.quantity; }, 0);
     var free = (l.capacity||0) - occ;
-    if(free > bestFree){ bestFree = free; best = l; }
+    if(free <= 0) return;
+    if(rows.length===0){
+      if(free > bestEmptyFree){ bestEmptyFree = free; bestEmpty = l; }
+    } else {
+      var isSameProductOnly = productId!==undefined && rows.every(function(r){
+        return r.productId===productId && (variationId===undefined || (r.variationId||null)===(variationId||null));
+      });
+      if(isSameProductOnly && free > bestSameFree){ bestSameFree = free; bestSame = l; }
+    }
   });
-  if(best && bestFree > 0) return best;
-  return null;
+  return bestSame || bestEmpty || null;
 }
 
 /* role helpers */
@@ -1967,9 +1985,20 @@ function openLocationDetail(locId, justCreated){
     items.forEach(function(s){ html += '<tr><td>'+esc(productLabel(s.productId, s.variationId))+'</td><td class="qty">'+s.quantity+'</td></tr>'; });
     html += '</tbody></table></div>';
   }
-  html += '<div class="modal-foot"><button class="btn" onclick="closeModal()">Fechar</button></div>';
+  var occNow = stockAtLocation(l.id);
+  html += '<div class="modal-foot"><button class="btn" onclick="closeModal()">Fechar</button>'+
+    (occNow===0 ? '<button class="btn btn-danger" id="btn-del-loc">Excluir localização</button>' : '')+
+    '</div>';
   openModal(html, {wide:true});
   mountQr('loc-qr-'+l.id, l.qrPayload);
+  var delBtn = document.getElementById('btn-del-loc');
+  if(delBtn) delBtn.addEventListener('click', function(){
+    if(!confirm('Excluir a localização '+l.code+'? Essa ação não pode ser desfeita.')) return;
+    STATE.locations = STATE.locations.filter(function(x){ return x.id!==l.id; });
+    STATE.stock = STATE.stock.filter(function(s){ return s.locationId!==l.id; });
+    addAudit('Excluiu localização','localizacao',l.id,l.code);
+    closeModal(); toast('Localização excluída.','good'); saveState(); render();
+  });
   var layoutSel = document.getElementById('f-loc-print-layout');
   layoutSel.addEventListener('change', function(){ document.getElementById('f-loc-thermal-width-wrap').style.display = layoutSel.value==='thermal' ? '' : 'none'; });
   document.getElementById('btn-loc-print').addEventListener('click', function(){
@@ -1986,7 +2015,7 @@ ROUTES.produtos = function(args){
   if(STATE.products.length===0){
     html += emptyState('Nenhum produto cadastrado. Cadastre pelo recebimento de um pedido de compra ou diretamente aqui.', '<button class="btn btn-primary" id="btn-add-prod-2">+ Novo produto</button>');
   } else {
-    html += '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Produto</th><th>Categoria</th><th>Estoque total</th><th></th></tr></thead><tbody id="prod-tbody"></tbody></table></div>';
+    html += '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Produto</th><th>Categoria</th><th>Estoque total</th><th>Status</th><th></th></tr></thead><tbody id="prod-tbody"></tbody></table></div>';
   }
   return html;
 };
@@ -1995,11 +2024,12 @@ function renderProdRows(filter){
   if(!tbody) return;
   var f = (filter||'').toLowerCase();
   var rows = STATE.products.filter(function(p){ return !f || p.name.toLowerCase().indexOf(f)>=0 || p.sku.toLowerCase().indexOf(f)>=0; });
-  if(rows.length===0){ tbody.innerHTML = '<tr><td colspan="5" class="empty-state">Nenhum produto encontrado.</td></tr>'; return; }
+  if(rows.length===0){ tbody.innerHTML = '<tr><td colspan="6" class="empty-state">Nenhum produto encontrado.</td></tr>'; return; }
   tbody.innerHTML = rows.map(function(p){
     var cat = findCategory(p.categoryId);
     var total = totalStockForProduct(p.id);
-    return '<tr><td class="code-cell">'+esc(p.sku)+'</td><td><a href="#/produtos/'+p.id+'">'+esc(p.name)+'</a></td><td>'+(cat?esc(cat.name):'—')+'</td><td class="qty">'+total+(total===0?' <span class="badge badge-warn">sem estoque</span>':'')+'</td><td class="right"><a class="btn btn-sm" href="#/produtos/'+p.id+'">Ver</a></td></tr>';
+    var isActive = p.active!==false;
+    return '<tr><td class="code-cell">'+esc(p.sku)+'</td><td><a href="#/produtos/'+p.id+'">'+esc(p.name)+'</a></td><td>'+(cat?esc(cat.name):'—')+'</td><td class="qty">'+total+(total===0?' <span class="badge badge-warn">sem estoque</span>':'')+'</td><td>'+(isActive?'<span class="badge badge-good">Ativo</span>':'<span class="badge badge-warn">Inativo</span>')+'</td><td class="right"><a class="btn btn-sm" href="#/produtos/'+p.id+'">Ver</a></td></tr>';
   }).join('');
 }
 ROUTES.produtos__after = function(args){
@@ -2018,10 +2048,12 @@ function productDetailHtml(id, opts){
   var cat = findCategory(p.categoryId);
   var stockRows = STATE.stock.filter(function(s){return s.productId===id;});
   var movs = STATE.stockMovements.filter(function(m){return m.productId===id;}).slice(0,20);
+  var isActive = p.active!==false;
   var html = '<div class="toolbar"><div><a href="'+(opts.backHref||'#/produtos')+'" class="small">← '+(opts.backLabel||'Voltar para produtos')+'</a></div>';
-  html += '<div class="toolbar-left">'+(opts.readOnly?'':'<button class="btn btn-sm" id="btn-edit-prod">Editar</button>')+'</div></div>';
+  html += '<div class="toolbar-left">'+(opts.readOnly?'':'<button class="btn btn-sm" id="btn-edit-prod">Editar</button> <button class="btn btn-sm" id="btn-toggle-active-prod">'+(isActive?'Desativar':'Reativar')+'</button>')+'</div></div>';
   html += '<div class="detail-grid">';
-  html += '<div class="card"><h3>'+esc(p.name)+'</h3><div class="muted small mt8">SKU '+esc(p.sku)+(cat?' · '+esc(cat.name):'')+(p.brand? ' · '+esc(p.brand):'')+'</div>';
+  html += '<div class="card"><h3>'+esc(p.name)+' '+(isActive?'<span class="badge badge-good">Ativo</span>':'<span class="badge badge-warn">Inativo</span>')+'</h3><div class="muted small mt8">SKU '+esc(p.sku)+(cat?' · '+esc(cat.name):'')+(p.brand? ' · '+esc(p.brand):'')+'</div>';
+  if(!isActive) html += '<div class="readonly-banner mt8" style="background:var(--warn-bg);color:var(--warn);border-color:var(--warn)">Produto desativado — não aparece mais pra escolher em novos pedidos de compra ou venda. O histórico e o estoque já existente continuam normais.</div>';
   if(p.variations && p.variations.length){
     html += '<h4 class="mt14">Variações e estoque</h4>';
     html += '<div class="table-wrap"><table><thead><tr><th>Variação</th><th>Total</th></tr></thead><tbody>';
@@ -2055,6 +2087,16 @@ function productDetailAfter(id, readOnly){
   if(readOnly) return;
   var btn = document.getElementById('btn-edit-prod');
   if(btn) btn.addEventListener('click', function(){ openProductForm(findProduct(id)); });
+  var tog = document.getElementById('btn-toggle-active-prod');
+  if(tog) tog.addEventListener('click', function(){
+    var p = findProduct(id);
+    if(!p) return;
+    var wasActive = p.active!==false;
+    p.active = wasActive ? false : true;
+    addAudit(wasActive?'Desativou produto':'Reativou produto','produto',p.id,p.name);
+    toast(wasActive?'Produto desativado.':'Produto reativado.','good'); saveState();
+    render();
+  });
 }
 
 var TEMP_VARIATIONS = [];
@@ -2218,7 +2260,7 @@ function renderPoItemRows(){
     row += '<div class="pill-tabs" style="margin:8px 0"><button type="button" class="pill-tab'+(it.mode==='existing'?' active':'')+'" data-mode="existing" data-idx="'+idx+'">Produto existente</button><button type="button" class="pill-tab'+(it.mode==='new'?' active':'')+'" data-mode="new" data-idx="'+idx+'">Produto novo</button></div>';
     if(it.mode==='existing'){
       var p = findProduct(it.productId);
-      row += '<div class="field-row"><div class="field"><label>Produto</label><select data-f="productId" data-idx="'+idx+'"><option value="">Selecione…</option>'+selectOptions(STATE.products,'id',function(pp){return pp.sku+' — '+pp.name;}, it.productId)+'</select></div>';
+      row += '<div class="field-row"><div class="field"><label>Produto</label><select data-f="productId" data-idx="'+idx+'"><option value="">Selecione…</option>'+selectOptions(activeProducts(),'id',function(pp){return pp.sku+' — '+pp.name;}, it.productId)+'</select></div>';
       if(p && p.variations && p.variations.length){
         row += '<div class="field"><label>Variação</label><select data-f="variationId" data-idx="'+idx+'"><option value="">—</option>'+selectOptions(p.variations,'id',function(v){return v.name;}, it.variationId)+'</select></div>';
       } else { row += '<div class="field"><label>Quantidade</label><input type="number" min="1" value="'+it.qty+'" data-f="qty" data-idx="'+idx+'"></div>'; }
@@ -2380,8 +2422,13 @@ function finalizeReceiving(po){
     var qty = it.qtyReceived||0;
     if(qty < it.qtyOrdered) anyDivergence = true;
     if(qty > 0){
-      var existingLoc = locationsForProduct(it.productId, it.variationId)[0];
-      var suggestion = existingLoc ? findLocation(existingLoc.locationId) : suggestLocationForNewItem();
+      /* Só reaproveita um local onde o produto já está se ainda sobra espaço
+         lá; senão cai no sugeridor geral (que também nunca mistura produto
+         diferente no mesmo endereço). */
+      var existingWithSpace = locationsForProduct(it.productId, it.variationId)
+        .map(function(s){ return findLocation(s.locationId); })
+        .find(function(l){ return l && ((l.capacity||0) - stockAtLocation(l.id)) > 0; });
+      var suggestion = existingWithSpace || suggestLocationForNewItem(it.productId, it.variationId);
       STATE.storageTasks.push({ id:uid('storage'), poId:po.id, poItemId:it.id, productId:it.productId, variationId:it.variationId,
         qtyPending: qty, suggestedLocationId: suggestion? suggestion.id : null, status:'PENDENTE' });
     }
@@ -2474,10 +2521,14 @@ function renderReceivingStep(){
     html += '<div class="modal-foot"><button class="btn" onclick="closeModal()">Cancelar</button><button class="btn btn-primary" id="btn-recv-confirm-arrival">'+(w.arrived?'Confirmar chegada →':'Confirmar que não chegou →')+'</button></div>';
   } else if(w.tab==='confirm'){
     var vn = variationName(product, it.variationId);
+    var mism = Number(it.qtyReceived) !== Number(it.qtyOrdered);
     html += '<div class="field"><label>Quantidade recebida agora</label><input type="number" id="f-recv-qty" min="0" value="'+it.qtyReceived+'"></div>';
     html += '<div class="field"><label style="display:flex;align-items:center;gap:8px;font-weight:400;cursor:pointer"><input type="checkbox" id="f-recv-variety-ok" checked style="width:auto"> Confirmo que a variedade recebida'+(vn?' — <strong>'+esc(vn)+'</strong>':'')+' — bate com o que foi pedido</label></div>';
-    if(Number(it.qtyReceived) < it.qtyOrdered) html += '<div class="readonly-banner" style="background:var(--bad-bg);color:var(--bad);border-color:var(--bad)">Quantidade menor que a pedida — este pedido ficará com divergência.</div>';
-    html += '<div class="modal-foot"><button class="btn" id="btn-recv-back-arrival">← Voltar</button><button class="btn btn-primary" id="btn-recv-confirm-qty">Confirmar quantidade e variedade →</button></div>';
+    html += '<div id="recv-mism-wrap" style="display:'+(mism?'block':'none')+'">';
+    html += '<div class="readonly-banner" style="background:var(--bad-bg);color:var(--bad);border-color:var(--bad)">Quantidade diferente da pedida ('+it.qtyOrdered+') — isso vai abrir uma divergência na tela de Compras → Divergências, pro escritório tratar com o fornecedor.</div>';
+    html += '<div class="field"><label>Justificativa (o que houve com essa diferença)</label><textarea id="f-recv-justif" rows="2" maxlength="300" placeholder="Conte o que aconteceu"></textarea></div>';
+    html += '</div>';
+    html += '<div class="modal-foot"><button class="btn" id="btn-recv-back-arrival">← Voltar</button><button class="btn btn-primary" id="btn-recv-confirm-qty">'+(mism?'Registrar divergência e continuar →':'Confirmar quantidade e variedade →')+'</button></div>';
   } else {
     html += '<p class="small muted">Gere '+it.qtyReceived+' QR Code(s) deste item — um para colar em cada unidade recebida, antes de guardar. É o mesmo código que será bipado depois na separação.</p>';
     html += '<div class="field-row"><div class="field"><label>Formato da etiqueta</label><select id="f-print-layout"><option value="a4">Folha A4 (etiquetas em grade)</option><option value="thermal">Impressora térmica (rolo)</option></select></div>';
@@ -2513,12 +2564,38 @@ function renderReceivingStep(){
     });
   } else if(w.tab==='confirm'){
     document.getElementById('btn-recv-back-arrival').addEventListener('click', function(){ w.tab='arrival'; renderReceivingStep(); });
-    document.getElementById('btn-recv-confirm-qty').addEventListener('click', function(){
-      var qty = Number(document.getElementById('f-recv-qty').value);
+    var qtyInput = document.getElementById('f-recv-qty');
+    var confirmBtn = document.getElementById('btn-recv-confirm-qty');
+    qtyInput.addEventListener('input', function(){
+      var isMism = Number(qtyInput.value) !== Number(it.qtyOrdered);
+      document.getElementById('recv-mism-wrap').style.display = isMism ? 'block' : 'none';
+      confirmBtn.textContent = isMism ? 'Registrar divergência e continuar →' : 'Confirmar quantidade e variedade →';
+    });
+    confirmBtn.addEventListener('click', function(){
+      var qty = Number(qtyInput.value);
       if(isNaN(qty) || qty<0){ toast('Informe uma quantidade válida.','bad'); return; }
       if(!document.getElementById('f-recv-variety-ok').checked){ toast('Confirme que a variedade recebida bate com o pedido — ou volte e marque "Não chegou" se o item estiver errado.','bad'); return; }
-      it.qtyReceived = qty;
-      w.tab = 'print'; renderReceivingStep();
+      var isMism = qty !== Number(it.qtyOrdered);
+      if(!isMism){ it.qtyReceived = qty; w.tab = 'print'; renderReceivingStep(); return; }
+      var justifEl = document.getElementById('f-recv-justif');
+      var justif = justifEl ? justifEl.value.trim() : '';
+      if(justif.length < 3){ toast('Escreva a justificativa da diferença.','bad'); return; }
+      confirmBtn.disabled = true; confirmBtn.textContent = 'Registrando…';
+      supabaseClient.rpc('create_occurrence', { p: {
+        stage:'ARMAZENAGEM', kind: qty < it.qtyOrdered ? 'FALTA' : 'SOBRA',
+        expected_qty: it.qtyOrdered, actual_qty: qty, justification: justif,
+        product_id: it.productId||null, variation_id: it.variationId||null,
+        product_label: label, ref_type:'compra', ref_id: po.id, ref_item_id: it.id, location_code: null
+      } }).then(function(r){
+        if(r.error) throw r.error;
+        it.qtyReceived = qty;
+        addAudit('Divergência na conferência do recebimento','pedido_compra',po.id, po.code+' · '+label+' · pedido '+it.qtyOrdered+' recebido '+qty);
+        toast('Divergência registrada. Vai aparecer em Compras → Divergências.','good');
+        w.tab = 'print'; renderReceivingStep();
+      }).catch(function(err){
+        confirmBtn.disabled = false; confirmBtn.textContent = 'Registrar divergência e continuar →';
+        toast('Não foi possível registrar a divergência.'+errDetail(err),'bad');
+      });
     });
   } else {
     var layoutSel = document.getElementById('f-print-layout');
@@ -2795,7 +2872,7 @@ function renderSoItemRows(){
     var avail = p ? totalStockForProduct(p.id, it.variationId||undefined) : null;
     var row = '<div class="card" style="padding:12px;margin-bottom:8px;">';
     row += '<div class="flex gap8 items-center"><label class="mb0" style="flex:1">Item '+(idx+1)+'</label><button type="button" class="btn btn-sm btn-ghost" data-rm-item="'+idx+'">Remover</button></div>';
-    row += '<div class="field-row mt8"><div class="field"><label>Produto</label><select data-f="productId" data-idx="'+idx+'"><option value="">Selecione…</option>'+selectOptions(STATE.products,'id',function(pp){return pp.sku+' — '+pp.name;}, it.productId)+'</select></div>';
+    row += '<div class="field-row mt8"><div class="field"><label>Produto</label><select data-f="productId" data-idx="'+idx+'"><option value="">Selecione…</option>'+selectOptions(activeProducts(),'id',function(pp){return pp.sku+' — '+pp.name;}, it.productId)+'</select></div>';
     if(p && p.variations && p.variations.length){
       row += '<div class="field"><label>Variação</label><select data-f="variationId" data-idx="'+idx+'"><option value="">—</option>'+selectOptions(p.variations,'id',function(v){return v.name;}, it.variationId)+'</select></div>';
     }
