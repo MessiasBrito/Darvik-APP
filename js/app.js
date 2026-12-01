@@ -126,6 +126,18 @@ function totalStockForProduct(productId, variationId){
 function activeProducts(){
   return STATE.products.filter(function(p){ return p.active!==false; });
 }
+/* Só deixa excluir produto DE VERDADE se ele nunca teve nenhum uso real —
+   sem isso, apagar destruiria rastro de pedidos/movimentações antigas (que
+   não têm FK pra produto, são só texto, mas perderiam o nome do produto pra
+   sempre). Fora esses casos (cadastro feito errado, por exemplo), o caminho
+   é desativar — por isso o botão de excluir só aparece quando dá. */
+function canDeleteProduct(id){
+  if(totalStockForProduct(id) > 0) return false;
+  if(STATE.stockMovements.some(function(m){ return m.productId===id; })) return false;
+  if(STATE.purchaseOrders.some(function(po){ return po.items.some(function(it){ return it.productId===id; }); })) return false;
+  if(STATE.salesOrders.some(function(so){ return so.items.some(function(it){ return it.productId===id; }); })) return false;
+  return true;
+}
 function stockAtLocation(locationId){
   var total = 0;
   STATE.stock.forEach(function(s){ if(s.locationId===locationId) total += s.quantity; });
@@ -2011,7 +2023,7 @@ function openLocationDetail(locId, justCreated){
 /* ============ PRODUTOS ============ */
 ROUTES.produtos = function(args){
   if(args && args[0]) return productDetailHtml(args[0]);
-  var html = '<div class="toolbar"><div class="toolbar-left"><input type="search" id="f-search-prod" placeholder="Buscar por nome ou SKU…" style="width:260px"></div><button class="btn btn-primary" id="btn-add-prod">+ Novo produto</button></div>';
+  var html = '<div class="toolbar"><div class="toolbar-left"><input type="search" id="f-search-prod" placeholder="Buscar por nome ou SKU…" style="width:260px"> <label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;font-size:13px;margin-left:8px"><input type="checkbox" id="f-show-inactive-prod" style="width:auto"> Mostrar inativos</label></div><button class="btn btn-primary" id="btn-add-prod">+ Novo produto</button></div>';
   if(STATE.products.length===0){
     html += emptyState('Nenhum produto cadastrado. Cadastre pelo recebimento de um pedido de compra ou diretamente aqui.', '<button class="btn btn-primary" id="btn-add-prod-2">+ Novo produto</button>');
   } else {
@@ -2019,12 +2031,15 @@ ROUTES.produtos = function(args){
   }
   return html;
 };
-function renderProdRows(filter){
+function renderProdRows(filter, showInactive){
   var tbody = document.getElementById('prod-tbody');
   if(!tbody) return;
   var f = (filter||'').toLowerCase();
-  var rows = STATE.products.filter(function(p){ return !f || p.name.toLowerCase().indexOf(f)>=0 || p.sku.toLowerCase().indexOf(f)>=0; });
-  if(rows.length===0){ tbody.innerHTML = '<tr><td colspan="6" class="empty-state">Nenhum produto encontrado.</td></tr>'; return; }
+  var rows = STATE.products.filter(function(p){
+    if(!showInactive && p.active===false) return false;
+    return !f || p.name.toLowerCase().indexOf(f)>=0 || p.sku.toLowerCase().indexOf(f)>=0;
+  });
+  if(rows.length===0){ tbody.innerHTML = '<tr><td colspan="6" class="empty-state">'+(showInactive?'Nenhum produto encontrado.':'Nenhum produto ativo encontrado. Marque "Mostrar inativos" pra ver os desativados também.')+'</td></tr>'; return; }
   tbody.innerHTML = rows.map(function(p){
     var cat = findCategory(p.categoryId);
     var total = totalStockForProduct(p.id);
@@ -2034,11 +2049,13 @@ function renderProdRows(filter){
 }
 ROUTES.produtos__after = function(args){
   if(args && args[0]) { productDetailAfter(args[0]); return; }
-  renderProdRows('');
+  renderProdRows('', false);
   var add = document.getElementById('btn-add-prod') || document.getElementById('btn-add-prod-2');
   if(add) add.addEventListener('click', function(){ openProductForm(null); });
   var search = document.getElementById('f-search-prod');
-  if(search) search.addEventListener('input', function(){ renderProdRows(search.value); });
+  var showInactive = document.getElementById('f-show-inactive-prod');
+  if(search) search.addEventListener('input', function(){ renderProdRows(search.value, showInactive.checked); });
+  if(showInactive) showInactive.addEventListener('change', function(){ renderProdRows(search.value, showInactive.checked); });
 };
 
 function productDetailHtml(id, opts){
@@ -2049,8 +2066,9 @@ function productDetailHtml(id, opts){
   var stockRows = STATE.stock.filter(function(s){return s.productId===id;});
   var movs = STATE.stockMovements.filter(function(m){return m.productId===id;}).slice(0,20);
   var isActive = p.active!==false;
+  var canDel = canDeleteProduct(id);
   var html = '<div class="toolbar"><div><a href="'+(opts.backHref||'#/produtos')+'" class="small">← '+(opts.backLabel||'Voltar para produtos')+'</a></div>';
-  html += '<div class="toolbar-left">'+(opts.readOnly?'':'<button class="btn btn-sm" id="btn-edit-prod">Editar</button> <button class="btn btn-sm" id="btn-toggle-active-prod">'+(isActive?'Desativar':'Reativar')+'</button>')+'</div></div>';
+  html += '<div class="toolbar-left">'+(opts.readOnly?'':'<button class="btn btn-sm" id="btn-edit-prod">Editar</button> <button class="btn btn-sm" id="btn-toggle-active-prod">'+(isActive?'Desativar':'Reativar')+'</button>'+(canDel?' <button class="btn btn-sm btn-danger" id="btn-del-prod">Excluir</button>':''))+'</div></div>';
   html += '<div class="detail-grid">';
   html += '<div class="card"><h3>'+esc(p.name)+' '+(isActive?'<span class="badge badge-good">Ativo</span>':'<span class="badge badge-warn">Inativo</span>')+'</h3><div class="muted small mt8">SKU '+esc(p.sku)+(cat?' · '+esc(cat.name):'')+(p.brand? ' · '+esc(p.brand):'')+'</div>';
   if(!isActive) html += '<div class="readonly-banner mt8" style="background:var(--warn-bg);color:var(--warn);border-color:var(--warn)">Produto desativado — não aparece mais pra escolher em novos pedidos de compra ou venda. O histórico e o estoque já existente continuam normais.</div>';
@@ -2096,6 +2114,16 @@ function productDetailAfter(id, readOnly){
     addAudit(wasActive?'Desativou produto':'Reativou produto','produto',p.id,p.name);
     toast(wasActive?'Produto desativado.':'Produto reativado.','good'); saveState();
     render();
+  });
+  var delBtn = document.getElementById('btn-del-prod');
+  if(delBtn) delBtn.addEventListener('click', function(){
+    var p = findProduct(id);
+    if(!p) return;
+    if(!confirm('Excluir o produto '+p.name+'? Essa ação não pode ser desfeita.')) return;
+    STATE.products = STATE.products.filter(function(x){ return x.id!==id; });
+    addAudit('Excluiu produto','produto',id,p.name);
+    toast('Produto excluído.','good'); saveState();
+    setRoute('/produtos');
   });
 }
 
@@ -2158,9 +2186,12 @@ function openProductForm(product, prefill, onSaved){
 
 /* ============ FORNECEDORES / CLIENTES (genérico) ============ */
 function partyModule(kind){ /* kind: 'suppliers' | 'customers' */
-  var conf = kind==='suppliers' ? {list:STATE.suppliers, uidKind:'sup', noun:'fornecedor'} : {list:STATE.customers, uidKind:'cus', noun:'cliente'};
+  var conf = kind==='suppliers'
+    ? {list:STATE.suppliers, uidKind:'sup', noun:'fornecedor', orders:STATE.purchaseOrders, orderKey:'supplierId'}
+    : {list:STATE.customers, uidKind:'cus', noun:'cliente', orders:STATE.salesOrders, orderKey:'customerId'};
   return conf;
 }
+function partyOrderCount(conf, id){ return conf.orders.filter(function(o){ return o[conf.orderKey]===id; }).length; }
 ROUTES.fornecedores = function(){ return partyListHtml('suppliers'); };
 ROUTES.clientes = function(){ return partyListHtml('customers'); };
 function partyListHtml(kind){
@@ -2170,7 +2201,7 @@ function partyListHtml(kind){
   else {
     html += '<div class="table-wrap"><table><thead><tr><th>Nome</th><th>Contato</th><th>Telefone</th><th></th></tr></thead><tbody>';
     conf.list.forEach(function(c){
-      html += '<tr><td>'+esc(c.name)+'</td><td>'+esc(c.contact||'—')+'</td><td>'+esc(c.phone||'—')+'</td><td class="right"><button class="btn btn-sm" data-edit-party="'+c.id+'">Editar</button></td></tr>';
+      html += '<tr><td>'+esc(c.name)+'</td><td>'+esc(c.contact||'—')+'</td><td>'+esc(c.phone||'—')+'</td><td class="right"><button class="btn btn-sm" data-edit-party="'+c.id+'">Editar</button> <button class="btn btn-sm btn-danger" data-del-party="'+c.id+'">Excluir</button></td></tr>';
     });
     html += '</tbody></table></div>';
   }
@@ -2183,6 +2214,16 @@ function partyAfter(kind){
   var add = document.getElementById('btn-add-party') || document.getElementById('btn-add-party-2');
   if(add) add.addEventListener('click', function(){ openPartyForm(kind, null); });
   document.querySelectorAll('[data-edit-party]').forEach(function(b){ b.addEventListener('click', function(){ openPartyForm(kind, byId(conf.list, b.getAttribute('data-edit-party'))); }); });
+  document.querySelectorAll('[data-del-party]').forEach(function(b){ b.addEventListener('click', function(){
+    var item = byId(conf.list, b.getAttribute('data-del-party'));
+    if(!item) return;
+    var n = partyOrderCount(conf, item.id);
+    var msg = 'Excluir '+(conf.noun==='fornecedor'?'o fornecedor':'o cliente')+' '+item.name+'?'+(n>0 ? ' Ele está em '+n+' pedido(s) — eles continuam no histórico, só ficam sem '+conf.noun+' identificado.' : '')+' Essa ação não pode ser desfeita.';
+    if(!confirm(msg)) return;
+    conf.list.splice(conf.list.indexOf(item), 1);
+    addAudit('Excluiu '+conf.noun, conf.noun, item.id, item.name);
+    toast('Excluído.','good'); saveState(); render();
+  }); });
 }
 function openPartyForm(kind, item, onSaved){
   var conf = partyModule(kind);
