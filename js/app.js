@@ -2023,7 +2023,12 @@ function openLocationDetail(locId, justCreated){
 /* ============ PRODUTOS ============ */
 ROUTES.produtos = function(args){
   if(args && args[0]) return productDetailHtml(args[0]);
-  var html = '<div class="toolbar"><div class="toolbar-left"><input type="search" id="f-search-prod" placeholder="Buscar por nome ou SKU…" style="width:260px"> <label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;font-size:13px;margin-left:8px"><input type="checkbox" id="f-show-inactive-prod" style="width:auto"> Mostrar inativos</label></div><button class="btn btn-primary" id="btn-add-prod">+ Novo produto</button></div>';
+  var html = '<div class="toolbar"><div class="toolbar-left"><input type="search" id="f-search-prod" placeholder="Buscar por nome ou SKU…" style="width:260px"> '+
+    '<label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;font-size:13px;margin-left:8px"><input type="checkbox" id="f-show-active-prod" checked style="width:auto"> Mostrar ativos</label>'+
+    '<label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;font-size:13px;margin-left:8px"><input type="checkbox" id="f-show-inactive-prod" style="width:auto"> Mostrar inativos</label>'+
+    '<label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;font-size:13px;margin-left:16px"><input type="checkbox" id="f-show-instock-prod" checked style="width:auto"> Com estoque</label>'+
+    '<label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;font-size:13px;margin-left:8px"><input type="checkbox" id="f-show-outstock-prod" checked style="width:auto"> Sem estoque</label>'+
+    '</div><button class="btn btn-primary" id="btn-add-prod">+ Novo produto</button></div>';
   if(STATE.products.length===0){
     html += emptyState('Nenhum produto cadastrado. Cadastre pelo recebimento de um pedido de compra ou diretamente aqui.', '<button class="btn btn-primary" id="btn-add-prod-2">+ Novo produto</button>');
   } else {
@@ -2031,15 +2036,26 @@ ROUTES.produtos = function(args){
   }
   return html;
 };
-function renderProdRows(filter, showInactive){
+function renderProdRows(filter, showActive, showInactive, showInStock, showOutStock){
   var tbody = document.getElementById('prod-tbody');
   if(!tbody) return;
   var f = (filter||'').toLowerCase();
   var rows = STATE.products.filter(function(p){
-    if(!showInactive && p.active===false) return false;
+    var isActive = p.active!==false;
+    if(isActive && !showActive) return false;
+    if(!isActive && !showInactive) return false;
+    var hasStock = totalStockForProduct(p.id) > 0;
+    if(hasStock && !showInStock) return false;
+    if(!hasStock && !showOutStock) return false;
     return !f || p.name.toLowerCase().indexOf(f)>=0 || p.sku.toLowerCase().indexOf(f)>=0;
   });
-  if(rows.length===0){ tbody.innerHTML = '<tr><td colspan="6" class="empty-state">'+(showInactive?'Nenhum produto encontrado.':'Nenhum produto ativo encontrado. Marque "Mostrar inativos" pra ver os desativados também.')+'</td></tr>'; return; }
+  if(rows.length===0){
+    var msg = 'Nenhum produto encontrado.';
+    if(!showActive && !showInactive) msg = 'Marque "Mostrar ativos" ou "Mostrar inativos" pra ver algum produto.';
+    else if(!showInStock && !showOutStock) msg = 'Marque "Com estoque" ou "Sem estoque" pra ver algum produto.';
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">'+msg+'</td></tr>';
+    return;
+  }
   tbody.innerHTML = rows.map(function(p){
     var cat = findCategory(p.categoryId);
     var total = totalStockForProduct(p.id);
@@ -2049,13 +2065,20 @@ function renderProdRows(filter, showInactive){
 }
 ROUTES.produtos__after = function(args){
   if(args && args[0]) { productDetailAfter(args[0]); return; }
-  renderProdRows('', false);
+  var search = document.getElementById('f-search-prod');
+  var showActive = document.getElementById('f-show-active-prod');
+  var showInactive = document.getElementById('f-show-inactive-prod');
+  var showInStock = document.getElementById('f-show-instock-prod');
+  var showOutStock = document.getElementById('f-show-outstock-prod');
+  function refresh(){ renderProdRows(search.value, showActive.checked, showInactive.checked, showInStock.checked, showOutStock.checked); }
+  refresh();
   var add = document.getElementById('btn-add-prod') || document.getElementById('btn-add-prod-2');
   if(add) add.addEventListener('click', function(){ openProductForm(null); });
-  var search = document.getElementById('f-search-prod');
-  var showInactive = document.getElementById('f-show-inactive-prod');
-  if(search) search.addEventListener('input', function(){ renderProdRows(search.value, showInactive.checked); });
-  if(showInactive) showInactive.addEventListener('change', function(){ renderProdRows(search.value, showInactive.checked); });
+  if(search) search.addEventListener('input', refresh);
+  showActive.addEventListener('change', refresh);
+  showInactive.addEventListener('change', refresh);
+  showInStock.addEventListener('change', refresh);
+  showOutStock.addEventListener('change', refresh);
 };
 
 function productDetailHtml(id, opts){
