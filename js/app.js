@@ -2477,14 +2477,14 @@ function openReceivingWizard(po){
     return;
   }
   po.items.forEach(function(it){ it.qtyReceived = it.qtyOrdered; });
-  RECV_WIZ = { po: po, idx: 0, tab: 'arrival', arrived: true };
+  RECV_WIZ = { po: po, idx: 0, tab: 'arrival', arrived: true, forceDeny: false };
   renderReceivingStep();
 }
 function finalizeReceiving(po){
   var anyDivergence = false;
   po.items.forEach(function(it){
     var qty = it.qtyReceived||0;
-    if(qty < it.qtyOrdered) anyDivergence = true;
+    if(qty !== it.qtyOrdered) anyDivergence = true;
     if(qty > 0){
       /* Só reaproveita um local onde o produto já está se ainda sobra espaço
          lá; senão cai no sugeridor geral (que também nunca mistura produto
@@ -2586,15 +2586,26 @@ function renderReceivingStep(){
   } else if(w.tab==='confirm'){
     var vn = variationName(product, it.variationId);
     var mism = Number(it.qtyReceived) !== Number(it.qtyOrdered);
+    var showPanel = mism || w.forceDeny;
+    var defaultKind = mism ? (Number(it.qtyReceived) < Number(it.qtyOrdered) ? 'FALTA' : 'SOBRA') : 'OUTROS';
     html += '<div class="field"><label>Quantidade recebida agora</label><input type="number" id="f-recv-qty" min="0" value="'+it.qtyReceived+'"></div>';
     html += '<div class="field"><label style="display:flex;align-items:center;gap:8px;font-weight:400;cursor:pointer"><input type="checkbox" id="f-recv-variety-ok" checked style="width:auto"> Confirmo que a variedade recebida'+(vn?' — <strong>'+esc(vn)+'</strong>':'')+' — bate com o que foi pedido</label></div>';
-    html += '<div id="recv-mism-wrap" style="display:'+(mism?'block':'none')+'">';
-    html += '<div class="readonly-banner" style="background:var(--bad-bg);color:var(--bad);border-color:var(--bad)">Quantidade diferente da pedida ('+it.qtyOrdered+') — isso vai abrir uma divergência na tela de Compras → Divergências, pro escritório tratar com o fornecedor.</div>';
+    html += '<div id="recv-mism-wrap" style="display:'+(showPanel?'block':'none')+'">';
+    html += '<div class="readonly-banner" style="background:var(--bad-bg);color:var(--bad);border-color:var(--bad)">Isso vai abrir uma divergência na tela de Compras → Divergências, pro escritório tratar com o fornecedor.</div>';
+    html += '<div class="field"><label>Tipo de divergência</label><select id="f-recv-kind">'+
+      '<option value="FALTA"'+(defaultKind==='FALTA'?' selected':'')+'>Falta — recebido a menos que o pedido ('+it.qtyOrdered+')</option>'+
+      '<option value="SOBRA"'+(defaultKind==='SOBRA'?' selected':'')+'>Sobra — recebido a mais que o pedido ('+it.qtyOrdered+')</option>'+
+      '<option value="OUTROS"'+(defaultKind==='OUTROS'?' selected':'')+'>Outros — quantidade bate, mas tem outro problema (item errado, avariado, etc.)</option>'+
+      '</select></div>';
     html += '<div class="field"><label>Justificativa (o que houve com essa diferença)</label><textarea id="f-recv-justif" rows="2" maxlength="300" placeholder="Conte o que aconteceu"></textarea></div>';
+    if(w.forceDeny) html += '<button type="button" class="btn btn-sm" id="btn-recv-cancel-deny">Cancelar divergência, só confirmar quantidade</button>';
     html += '</div>';
-    html += '<div class="modal-foot"><button class="btn" id="btn-recv-back-arrival">← Voltar</button><button class="btn btn-primary" id="btn-recv-confirm-qty">'+(mism?'Registrar divergência e continuar →':'Confirmar quantidade e variedade →')+'</button></div>';
+    html += '<div class="modal-foot"><button class="btn" id="btn-recv-back-arrival">← Voltar</button>'+(showPanel?'':'<button class="btn btn-danger" id="btn-recv-deny">Negar</button>')+'<button class="btn btn-primary" id="btn-recv-confirm-qty">'+(showPanel?'Registrar divergência e continuar →':'Confirmar quantidade e variedade →')+'</button></div>';
   } else {
-    html += '<p class="small muted">Gere '+it.qtyReceived+' QR Code(s) deste item — um para colar em cada unidade recebida, antes de guardar. É o mesmo código que será bipado depois na separação.</p>';
+    html += '<div class="field"><label>Quantas etiquetas gerar</label><div class="pill-tabs" style="margin:0">'+
+      '<button type="button" class="pill-tab active" data-printmode="unit">1 por unidade ('+it.qtyReceived+')</button>'+
+      '<button type="button" class="pill-tab" data-printmode="lote">1 só, para o lote</button>'+
+      '</div><p class="small muted mt8">Use "1 por unidade" pra colar um código em cada peça antes de guardar — é o mesmo código bipado depois na separação. Use "1 só, para o lote" quando vários itens pequenos ficam juntos numa caixa: gera 1 QR Code pra colar na frente da caixa, representando os '+it.qtyReceived+' que estão dentro (o bipe na separação continua funcionando igual, lendo esse mesmo código).</p></div>';
     html += '<div class="field-row"><div class="field"><label>Formato da etiqueta</label><select id="f-print-layout"><option value="a4">Folha A4 (etiquetas em grade)</option><option value="thermal">Impressora térmica (rolo)</option></select></div>';
     html += '<div class="field" id="f-thermal-width-wrap" style="display:none"><label>Largura da etiqueta térmica</label><select id="f-thermal-width"><option value="40">40mm</option><option value="50">50mm</option><option value="58" selected>58mm</option><option value="80">80mm</option><option value="100">100mm</option></select></div></div>';
     html += '<p class="small muted">Ao clicar em gerar, o PDF com as etiquetas aparece aqui embaixo, pronto — use os botões do próprio visualizador de PDF para baixar o arquivo ou imprimir direto (funciona tanto em impressora comum A4 quanto térmica).</p>';
@@ -2623,37 +2634,56 @@ function renderReceivingStep(){
       if(w.arrived){ w.tab = 'confirm'; renderReceivingStep(); }
       else {
         it.qtyReceived = 0;
-        w.idx += 1; w.arrived = true; w.tab = 'arrival'; renderReceivingStep();
+        w.idx += 1; w.arrived = true; w.tab = 'arrival'; w.forceDeny = false; renderReceivingStep();
       }
     });
   } else if(w.tab==='confirm'){
     document.getElementById('btn-recv-back-arrival').addEventListener('click', function(){ w.tab='arrival'; renderReceivingStep(); });
     var qtyInput = document.getElementById('f-recv-qty');
     var confirmBtn = document.getElementById('btn-recv-confirm-qty');
+    var denyBtn = document.getElementById('btn-recv-deny');
+    var cancelDenyBtn = document.getElementById('btn-recv-cancel-deny');
     qtyInput.addEventListener('input', function(){
       var isMism = Number(qtyInput.value) !== Number(it.qtyOrdered);
-      document.getElementById('recv-mism-wrap').style.display = isMism ? 'block' : 'none';
-      confirmBtn.textContent = isMism ? 'Registrar divergência e continuar →' : 'Confirmar quantidade e variedade →';
+      var show = isMism || w.forceDeny;
+      document.getElementById('recv-mism-wrap').style.display = show ? 'block' : 'none';
+      confirmBtn.textContent = show ? 'Registrar divergência e continuar →' : 'Confirmar quantidade e variedade →';
+      if(denyBtn) denyBtn.style.display = show ? 'none' : '';
+    });
+    if(denyBtn) denyBtn.addEventListener('click', function(){
+      var q = Number(qtyInput.value);
+      if(!isNaN(q) && q>=0) it.qtyReceived = q;
+      w.forceDeny = true; renderReceivingStep();
+    });
+    if(cancelDenyBtn) cancelDenyBtn.addEventListener('click', function(){
+      var q = Number(qtyInput.value);
+      if(!isNaN(q) && q>=0) it.qtyReceived = q;
+      w.forceDeny = false; renderReceivingStep();
     });
     confirmBtn.addEventListener('click', function(){
       var qty = Number(qtyInput.value);
       if(isNaN(qty) || qty<0){ toast('Informe uma quantidade válida.','bad'); return; }
       if(!document.getElementById('f-recv-variety-ok').checked){ toast('Confirme que a variedade recebida bate com o pedido — ou volte e marque "Não chegou" se o item estiver errado.','bad'); return; }
       var isMism = qty !== Number(it.qtyOrdered);
-      if(!isMism){ it.qtyReceived = qty; w.tab = 'print'; renderReceivingStep(); return; }
+      var showPanel = isMism || w.forceDeny;
+      if(!showPanel){ it.qtyReceived = qty; w.forceDeny = false; w.tab = 'print'; renderReceivingStep(); return; }
+      var kind = document.getElementById('f-recv-kind').value;
       var justifEl = document.getElementById('f-recv-justif');
       var justif = justifEl ? justifEl.value.trim() : '';
       if(justif.length < 3){ toast('Escreva a justificativa da diferença.','bad'); return; }
+      if(kind==='FALTA' && !(qty < it.qtyOrdered)){ toast('Para "Falta", a quantidade recebida precisa ser menor que a pedida ('+it.qtyOrdered+'). Ajuste a quantidade ou escolha outro tipo.','bad'); return; }
+      if(kind==='SOBRA' && !(qty > it.qtyOrdered)){ toast('Para "Sobra", a quantidade recebida precisa ser maior que a pedida ('+it.qtyOrdered+'). Ajuste a quantidade ou escolha outro tipo.','bad'); return; }
+      var actualQty = kind==='OUTROS' ? null : qty;
       confirmBtn.disabled = true; confirmBtn.textContent = 'Registrando…';
       supabaseClient.rpc('create_occurrence', { p: {
-        stage:'ARMAZENAGEM', kind: qty < it.qtyOrdered ? 'FALTA' : 'SOBRA',
-        expected_qty: it.qtyOrdered, actual_qty: qty, justification: justif,
+        stage:'ARMAZENAGEM', kind: kind,
+        expected_qty: it.qtyOrdered, actual_qty: actualQty, justification: justif,
         product_id: it.productId||null, variation_id: it.variationId||null,
         product_label: label, ref_type:'compra', ref_id: po.id, ref_item_id: it.id, location_code: null
       } }).then(function(r){
         if(r.error) throw r.error;
-        it.qtyReceived = qty;
-        addAudit('Divergência na conferência do recebimento','pedido_compra',po.id, po.code+' · '+label+' · pedido '+it.qtyOrdered+' recebido '+qty);
+        it.qtyReceived = qty; w.forceDeny = false;
+        addAudit('Divergência na conferência do recebimento','pedido_compra',po.id, po.code+' · '+label+' · pedido '+it.qtyOrdered+' recebido '+qty+' · '+kind);
         toast('Divergência registrada. Vai aparecer em Compras → Divergências.','good');
         w.tab = 'print'; renderReceivingStep();
       }).catch(function(err){
@@ -2665,13 +2695,23 @@ function renderReceivingStep(){
     var layoutSel = document.getElementById('f-print-layout');
     layoutSel.addEventListener('change', function(){ document.getElementById('f-thermal-width-wrap').style.display = layoutSel.value==='thermal' ? '' : 'none'; });
     document.getElementById('btn-recv-back').addEventListener('click', function(){ w.tab='confirm'; renderReceivingStep(); });
-    document.getElementById('btn-recv-print').addEventListener('click', function(){
+    var printBtn = document.getElementById('btn-recv-print');
+    var printQty = it.qtyReceived;
+    document.querySelectorAll('[data-printmode]').forEach(function(b){
+      b.addEventListener('click', function(){
+        document.querySelectorAll('[data-printmode]').forEach(function(x){ x.classList.remove('active'); });
+        b.classList.add('active');
+        printQty = b.getAttribute('data-printmode')==='lote' ? 1 : it.qtyReceived;
+        printBtn.textContent = 'Gerar '+printQty+' QR Code(s)';
+      });
+    });
+    printBtn.addEventListener('click', function(){
       if(!it.qtyReceived || it.qtyReceived<=0){ toast('Quantidade recebida precisa ser maior que zero para imprimir.','bad'); return; }
       if(!product){ toast('Produto não encontrado.','bad'); return; }
-      generateAndShowLabelsPdf('PRD:'+product.id, it.qtyReceived, layoutSel.value, document.getElementById('f-thermal-width').value, label, product.sku);
+      generateAndShowLabelsPdf('PRD:'+product.id, printQty, layoutSel.value, document.getElementById('f-thermal-width').value, label, product.sku);
     });
     document.getElementById('btn-recv-next').addEventListener('click', function(){
-      w.idx += 1; w.arrived = true; w.tab = 'arrival'; renderReceivingStep();
+      w.idx += 1; w.arrived = true; w.tab = 'arrival'; w.forceDeny = false; renderReceivingStep();
     });
   }
 }
