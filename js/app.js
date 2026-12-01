@@ -1897,8 +1897,20 @@ function openOccurrenceModal(o){
     var r = await supabaseClient.rpc('update_occurrence', { p_id:o.id, p_status:status, p_note:note||null, p_resolution: status==='RESOLVIDA' ? res : null });
     if(r.error){ err('Não foi possível salvar.'+errDetail(r.error)); return; }
     addAudit('Ocorrência '+o.code+': '+(OCC_STATUS[status]||[0,status])[1],'ocorrencia',o.id,o.product_label||'');
+    await refreshOccurrences();
+    /* Se essa era a última divergência em aberto desse pedido de compra, o
+       pedido sai de "Divergência no recebimento" pra "Recebido" sozinho —
+       senão ficaria para sempre marcado como divergência mesmo depois de
+       tudo resolvido, confundindo o contador de "Pedidos de compra". */
+    if(status==='RESOLVIDA' && o.stage==='ARMAZENAGEM' && o.ref_type==='compra'){
+      var relatedPo = findPO(o.ref_id);
+      if(relatedPo && relatedPo.status==='RECEBIMENTO_COM_DIVERGENCIA'){
+        var stillOpen = OCC.some(function(x){ return x.ref_id===o.ref_id && x.ref_type==='compra' && x.status!=='RESOLVIDA'; });
+        if(!stillOpen){ relatedPo.status = 'RECEBIDO'; addAudit('Divergências do pedido resolvidas — pedido marcado como recebido','pedido_compra',relatedPo.id,relatedPo.code); }
+      }
+    }
     saveState();
-    await refreshOccurrences(); closeModal(); toast('Ocorrência atualizada.','good'); render();
+    closeModal(); toast('Ocorrência atualizada.','good'); render();
   }
   var a = document.getElementById('occ-analise'); if(a) a.addEventListener('click', function(){ go('EM_ANALISE'); });
   document.getElementById('occ-encam').addEventListener('click', function(){ go('ENCAMINHADA'); });
