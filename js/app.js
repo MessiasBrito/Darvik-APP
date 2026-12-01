@@ -1718,7 +1718,7 @@ var OCC_STAGE = { ARMAZENAGEM:'Armazenagem', SEPARACAO:'Separação', CONFERENCI
 var OCC_KIND = { FALTA:'Falta', SOBRA:'Sobra', OUTROS:'Outros' };
 var OCC_STATUS = { ABERTA:['warn','Aberta'], EM_ANALISE:['info','Em análise'], ENCAMINHADA:['accent','Encaminhada'], RESOLVIDA:['good','Resolvida'] };
 var OCC_RES = {
-  compras: ['Aguardando reenvio do fornecedor','Devolução total','Sobra aceita','Pedido ajustado'],
+  compras: ['Aguardando reenvio do fornecedor','Devolução total','Devolução do excedente','Sobra aceita','Pedido ajustado'],
   vendas: ['Aguardar reposição','Enviar parcial','Trocar produto','Cancelar item'],
   estoque: ['Resolvido no estoque (ajuste)']
 };
@@ -1848,13 +1848,24 @@ function openOccurrenceModal(o){
     html += '<li>'+fmtDate(new Date(h.at).getTime())+' · <b>'+esc(h.by||'')+'</b> · '+esc(h.action||'')+(h.resolution?' ('+esc(h.resolution)+')':'')+(h.note?' — '+esc(h.note):'')+'</li>';
   });
   html += '</ul>';
+  /* Falta, de pedido de compra: o fornecedor pode mandar o restante depois.
+     Isso fica disponível independente de aberta/resolvida (a ocorrência em
+     si registra o que já aconteceu; "chegou o resto" é um evento novo). */
+  var missingQty = o.kind==='FALTA' && o.expected_qty!=null && o.actual_qty!=null ? (Number(o.expected_qty)-Number(o.actual_qty)) : 0;
+  var canRegisterArrival = o.stage==='ARMAZENAGEM' && o.ref_type==='compra' && o.kind==='FALTA' && missingQty>0;
+  if(canRegisterArrival){
+    html += '<div class="card mt14" style="padding:12px"><div style="font-weight:600;font-size:14px">O fornecedor mandou o restante?</div>';
+    html += '<div class="small muted mt8">Faltaram '+missingQty+' unidade(s) desse item. Quando chegarem, registra aqui que cria uma armazenagem nova só com essa quantidade — sem mexer no que já foi guardado nem nessa ocorrência.</div>';
+    html += '<div class="field-row mt8"><div class="field"><label>Quantas chegaram agora</label><input type="number" id="f-occ-arrival-qty" min="1" value="'+missingQty+'"></div></div>';
+    html += '<button class="btn btn-primary btn-sm" id="btn-occ-arrival">Registrar chegada e criar armazenagem</button></div>';
+  }
   if(open){
     var opts = [];
     var u = currentUser();
     var adm = u && u.role === 'ADMIN';
     if(adm || canAccessRoute(o.stage==='ARMAZENAGEM' ? 'compras' : 'vendas') || canAccessRoute(o.stage==='ARMAZENAGEM' ? 'divergencias' : 'ocorrencias_vendas')) opts = opts.concat(o.stage==='ARMAZENAGEM' ? OCC_RES.compras : OCC_RES.vendas);
     if(adm || canAccessRoute('estoque')) opts = opts.concat(OCC_RES.estoque);
-    if(o.stage==='ARMAZENAGEM' && o.kind!=='SOBRA') opts = opts.filter(function(x){ return x !== 'Sobra aceita'; });
+    if(o.stage==='ARMAZENAGEM' && o.kind!=='SOBRA') opts = opts.filter(function(x){ return x !== 'Sobra aceita' && x !== 'Devolução do excedente'; });
     html += '<div class="field mt14"><label>Observação</label><textarea id="f-occ-note" rows="2" placeholder="Escreva o que foi feito ou combinado"></textarea></div>';
     html += '<div class="field"><label>Como foi resolvida (para Resolver)</label><select id="f-occ-res"><option value="">Escolha…</option>'+opts.map(function(x){ return '<option>'+esc(x)+'</option>'; }).join('')+'</select></div>';
     html += '<div id="occ-err" class="login-error" style="display:none"></div>';
@@ -1865,6 +1876,17 @@ function openOccurrenceModal(o){
     html += '<div class="modal-foot"><button class="btn btn-primary" onclick="closeModal()">Fechar</button></div>';
   }
   openModal(html);
+  var arrBtn = document.getElementById('btn-occ-arrival');
+  if(arrBtn) arrBtn.addEventListener('click', async function(){
+    var qty = Number(document.getElementById('f-occ-arrival-qty').value);
+    if(isNaN(qty) || qty<=0){ toast('Informe uma quantidade válida.','bad'); return; }
+    arrBtn.disabled = true; arrBtn.textContent = 'Registrando…';
+    var r = await supabaseClient.rpc('register_occurrence_arrival', { p_id:o.id, p_qty:qty });
+    if(r.error){ toast('Não foi possível registrar.'+errDetail(r.error),'bad'); arrBtn.disabled=false; arrBtn.textContent='Registrar chegada e criar armazenagem'; return; }
+    addAudit('Ocorrência '+o.code+': chegada do restante registrada','ocorrencia',o.id, qty+' un.');
+    saveState();
+    await refreshOccurrences(); closeModal(); toast('Chegada registrada — nova armazenagem criada pro restante.','good'); render();
+  });
   if(!open) return;
   function err(m){ var e=document.getElementById('occ-err'); e.textContent=m; e.style.display='block'; }
   async function go(status){
